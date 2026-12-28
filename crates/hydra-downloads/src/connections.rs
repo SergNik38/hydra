@@ -68,6 +68,13 @@ fn servers() -> MutexGuard<'static, Option<HashMap<String, Known>>> {
     SERVERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Clears what servers taught us. Tests share one loopback address, so they
+/// start from a clean slate instead of a different address each.
+#[cfg(test)]
+pub(crate) fn forget_servers() {
+    *servers() = None;
+}
+
 /// The servers of a hoster share its limits: `file-eu-1.example.com` and
 /// `file-us-2.example.com` are both `example.com`.
 pub fn server_of(url: &str) -> String {

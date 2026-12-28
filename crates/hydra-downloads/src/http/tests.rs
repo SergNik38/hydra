@@ -44,9 +44,10 @@ struct Server {
 }
 
 impl Server {
-    /// Each test has its own `address`: downloads remember a server's limits.
-    fn start(address: &str, size: usize, rules: Rules) -> Server {
-        let listener = TcpListener::bind((address, 0)).unwrap();
+    /// Tests share the loopback address macOS assigns (only 127.0.0.1) and
+    /// take turns, so one test never sees another's learned limits.
+    fn start(size: usize, rules: Rules) -> Server {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let url = format!("http://{address}/file.bin");
         let data: Arc<Vec<u8>> = Arc::new(
@@ -173,6 +174,17 @@ fn serve(
     }
 }
 
+/// Runs one download test at a time with a clean memory of server limits.
+async fn isolated() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let guard = LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    crate::connections::forget_servers();
+    guard
+}
+
 /// An empty folder for one test, with the range metadata beside it.
 fn folder(name: &str) -> PathBuf {
     static SETUP: Once = Once::new();
@@ -206,12 +218,13 @@ fn assert_complete(server: &Server, folder: &Path) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn keeps_to_the_connections_a_server_allows() {
+    let _isolated = isolated().await;
     let rules = Rules {
         most: Some(2),
         speed: Some(20 * MB),
         ..Rules::default()
     };
-    let (server, folder) = (Server::start("127.0.0.2", 60 * MB, rules), folder("limit"));
+    let (server, folder) = (Server::start(60 * MB, rules), folder("limit"));
     HttpDownloader::new()
         .start(options(&server, &folder, 8))
         .await
@@ -224,12 +237,13 @@ async fn keeps_to_the_connections_a_server_allows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_connection_goes_on_where_it_stopped() {
+    let _isolated = isolated().await;
     let rules = Rules {
         drop_after: Some(9 * MB),
         speed: Some(40 * MB),
         ..Rules::default()
     };
-    let (server, folder) = (Server::start("127.0.0.3", 80 * MB, rules), folder("drop"));
+    let (server, folder) = (Server::start(80 * MB, rules), folder("drop"));
     HttpDownloader::new()
         .start(options(&server, &folder, 4))
         .await
@@ -239,13 +253,14 @@ async fn a_dropped_connection_goes_on_where_it_stopped() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn asks_nothing_while_the_server_wants_quiet() {
+    let _isolated = isolated().await;
     let rules = Rules {
         requests: Some(1),
         quiet: Duration::from_secs(2),
         speed: Some(20 * MB),
         ..Rules::default()
     };
-    let (server, folder) = (Server::start("127.0.0.4", 60 * MB, rules), folder("quiet"));
+    let (server, folder) = (Server::start(60 * MB, rules), folder("quiet"));
     HttpDownloader::new()
         .start(options(&server, &folder, 4))
         .await
@@ -264,11 +279,12 @@ async fn asks_nothing_while_the_server_wants_quiet() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resumes_after_pauses() {
+    let _isolated = isolated().await;
     let rules = Rules {
         speed: Some(10 * MB),
         ..Rules::default()
     };
-    let (server, folder) = (Server::start("127.0.0.5", 60 * MB, rules), folder("pause"));
+    let (server, folder) = (Server::start(60 * MB, rules), folder("pause"));
     for _ in 0..3 {
         let downloader = HttpDownloader::new();
         let run = tokio::spawn({
