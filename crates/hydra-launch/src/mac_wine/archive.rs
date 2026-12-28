@@ -1,14 +1,15 @@
-//! Verified downloads, archive extraction with the system tar, and safe
-//! publication of extracted runtime directories.
+//! Verified downloads, validated archive extraction, and safe publication of
+//! extracted runtime directories.
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use flate2::read::GzDecoder;
+use lzma_rust2::XzReader;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -83,6 +84,14 @@ pub(crate) fn download_verified(options: VerifiedDownload<'_>) -> Result<(), Str
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .user_agent("HydraLauncher")
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if !redirect_is_allowed(attempt.url().scheme(), attempt.previous().len()) {
+                attempt.error("Refusing a non-https or excessive redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|error| format!("Failed to create the download client: {error}"))?;
     let mut response = client
@@ -99,6 +108,77 @@ pub(crate) fn download_verified(options: VerifiedDownload<'_>) -> Result<(), Str
     if total.is_some_and(|length| length > max_bytes) {
         return Err(format!("Download exceeds {max_bytes} bytes"));
     }
+    write_verified_stream(
+        &mut response,
+        destination,
+        sha256,
+        max_bytes,
+        total,
+        &mut |received, total| {
+            if let Some(progress) = on_progress.as_deref_mut() {
+                progress(received, total);
+            }
+        },
+    )
+}
+
+fn redirect_is_allowed(scheme: &str, previous: usize) -> bool {
+    scheme == "https" && previous < 10
+}
+
+/// Reads `reader` into memory-safe bounds, checking both the length ceiling
+/// and the SHA256 before the caller publishes the destination file.
+pub(crate) fn copy_verified(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    sha256: &str,
+    max_bytes: u64,
+    total: Option<u64>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    if !is_sha256(sha256) {
+        return Err("Download has an invalid sha256".into());
+    }
+    let mut hasher = Sha256::new();
+    let mut received = 0u64;
+    let mut buffer = [0u8; READ_BUFFER_BYTES];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("Failed to download: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        received += read as u64;
+        if received > max_bytes {
+            return Err(format!("Download exceeds {max_bytes} bytes"));
+        }
+        hasher.update(&buffer[..read]);
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("Failed to write the download: {error}"))?;
+        on_progress(received, total);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    if !digest.eq_ignore_ascii_case(sha256) {
+        return Err("Download failed the sha256 check".into());
+    }
+    Ok(())
+}
+
+/// Copies a stream into a temporary sibling of `destination` and renames it
+/// into place only after the digest and length checks pass.
+pub(crate) fn write_verified_stream(
+    reader: &mut impl Read,
+    destination: &Path,
+    sha256: &str,
+    max_bytes: u64,
+    total: Option<u64>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    if !is_sha256(sha256) {
+        return Err("Download has an invalid sha256".into());
+    }
     let parent = destination
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", destination.display()))?;
@@ -106,33 +186,9 @@ pub(crate) fn download_verified(options: VerifiedDownload<'_>) -> Result<(), Str
     let temporary = parent.join(format!(".download-{}.tmp", Uuid::new_v4()));
     let result = (|| -> Result<(), String> {
         let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
-        let mut hasher = Sha256::new();
-        let mut received = 0u64;
-        let mut buffer = [0u8; READ_BUFFER_BYTES];
-        loop {
-            let read = response
-                .read(&mut buffer)
-                .map_err(|error| format!("Failed to download {url}: {error}"))?;
-            if read == 0 {
-                break;
-            }
-            received += read as u64;
-            if received > max_bytes {
-                return Err(format!("Download exceeds {max_bytes} bytes"));
-            }
-            hasher.update(&buffer[..read]);
-            file.write_all(&buffer[..read])
-                .map_err(|error| error.to_string())?;
-            if let Some(progress) = on_progress.as_deref_mut() {
-                progress(received, total);
-            }
-        }
+        copy_verified(reader, &mut file, sha256, max_bytes, total, on_progress)?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
-        let digest = format!("{:x}", hasher.finalize());
-        if !digest.eq_ignore_ascii_case(sha256) {
-            return Err("Wine runtime download failed the sha256 check".into());
-        }
         std::fs::rename(&temporary, destination).map_err(|error| error.to_string())
     })();
     if result.is_err() {
@@ -147,37 +203,140 @@ pub(crate) enum Compression {
     Gzip,
 }
 
-/// Extracts an archive with `/usr/bin/tar` directly (never through a shell).
+fn archive_reader(archive: &Path, compression: Compression) -> Result<Box<dyn Read>, String> {
+    let file = File::open(archive).map_err(|error| format!("{}: {error}", archive.display()))?;
+    Ok(match compression {
+        Compression::Xz => Box::new(XzReader::new(file, true)),
+        Compression::Gzip => Box::new(GzDecoder::new(file)),
+    })
+}
+
+fn member_path_is_safe(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return false;
+    }
+    let mut components = path.components();
+    let mut any = false;
+    for component in &mut components {
+        match component {
+            Component::Normal(_) => any = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    any
+}
+
+/// Relative links are resolved from the entry's parent directory (symlinks)
+/// or the archive root (hard links); neither may escape the extraction root.
+fn link_target_is_safe(entry: &Path, target: &Path, hard_link: bool) -> bool {
+    if target.as_os_str().is_empty() || target.is_absolute() {
+        return false;
+    }
+    let mut depth = if hard_link {
+        0usize
+    } else {
+        entry
+            .parent()
+            .map(|parent| {
+                parent
+                    .components()
+                    .filter(|component| matches!(component, Component::Normal(_)))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn validate_tar_members<R: Read>(reader: R) -> Result<(), String> {
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive
+        .entries()
+        .map_err(|error| format!("Failed to read the archive: {error}"))?
+    {
+        let entry = entry.map_err(|error| format!("Failed to read the archive: {error}"))?;
+        let path = entry
+            .path()
+            .map_err(|error| format!("Archive member has an invalid path: {error}"))?;
+        if !member_path_is_safe(&path) {
+            return Err(format!(
+                "Refusing an unsafe archive member path: {}",
+                path.display()
+            ));
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_file() || kind.is_dir() {
+            continue;
+        }
+        if kind.is_symlink() || kind.is_hard_link() {
+            let target = entry
+                .link_name()
+                .map_err(|error| format!("Archive link has an invalid target: {error}"))?
+                .ok_or_else(|| "Archive link has no target".to_string())?;
+            if !link_target_is_safe(&path, &target, kind.is_hard_link()) {
+                return Err(format!(
+                    "Refusing an archive link that escapes the extraction root: {}",
+                    path.display()
+                ));
+            }
+            continue;
+        }
+        return Err(format!(
+            "Refusing an unsupported archive member type: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_archive_members(archive: &Path, compression: Compression) -> Result<(), String> {
+    let reader = archive_reader(archive, compression)?;
+    validate_tar_members(reader)
+        .map_err(|error| format!("Failed to validate {}: {error}", archive.display()))
+}
+
+/// Extracts an archive into a fresh directory after validating every member
+/// path and link target. Never runs a shell.
 pub(crate) fn extract_archive(
     archive: &Path,
     destination: &Path,
     compression: Compression,
 ) -> Result<(), String> {
+    validate_archive_members(archive, compression)?;
     std::fs::create_dir_all(destination).map_err(|error| error.to_string())?;
-    let flag = match compression {
-        Compression::Xz => "-xJf",
-        Compression::Gzip => "-xzf",
-    };
-    let output = Command::new("/usr/bin/tar")
-        .arg(flag)
-        .arg(archive)
-        .arg("-C")
-        .arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("Failed to run /usr/bin/tar: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!(
-            "Failed to extract {}: {}",
-            archive.display(),
-            stderr.trim()
-        ))
+    let reader = archive_reader(archive, compression)?;
+    let mut tar_archive = tar::Archive::new(reader);
+    for entry in tar_archive
+        .entries()
+        .map_err(|error| format!("Failed to extract {}: {error}", archive.display()))?
+    {
+        let mut entry =
+            entry.map_err(|error| format!("Failed to extract {}: {error}", archive.display()))?;
+        if !entry
+            .unpack_in(destination)
+            .map_err(|error| format!("Failed to extract {}: {error}", archive.display()))?
+        {
+            return Err(format!(
+                "Refusing an archive member that escapes {}",
+                destination.display()
+            ));
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -322,6 +481,7 @@ pub(crate) fn publish_directory(staged: &Path, target: &Path) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     struct Folder(PathBuf);
 
@@ -422,6 +582,216 @@ mod tests {
         std::fs::remove_file(root.join("nested/DXVK/x64/d3d11.dll")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("nested/DXVK/x64/d3d11.dll")).unwrap();
         assert!(find_dxvk_root(&root).is_none());
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use flate2::Compression as GzipCompression;
+        use flate2::write::GzEncoder;
+        let mut encoder = GzEncoder::new(Vec::new(), GzipCompression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn raw_tar(entries: &[(&str, u8, &str)]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        for (name, entry_type, link) in entries {
+            let mut header = tar::Header::new_ustar();
+            {
+                let bytes = header.as_mut_bytes();
+                bytes[..100].fill(0);
+                bytes[157..257].fill(0);
+                bytes[..name.len()].copy_from_slice(name.as_bytes());
+                bytes[157..157 + link.len()].copy_from_slice(link.as_bytes());
+                bytes[156] = *entry_type;
+            }
+            header.set_size(0);
+            header.set_cksum();
+            archive.extend_from_slice(header.as_bytes());
+        }
+        archive.extend_from_slice(&[0u8; 1024]);
+        archive
+    }
+
+    fn folder_names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn verified_streams_only_publish_validated_content() {
+        let folder = Folder::new("verified-stream");
+        let bytes = b"wine runtime fixture payload";
+        let digest = sha256_bytes(bytes);
+        let destination = folder.0.join("good.bin");
+        let mut progress_calls = 0;
+        write_verified_stream(
+            &mut Cursor::new(bytes),
+            &destination,
+            &digest,
+            1024,
+            Some(bytes.len() as u64),
+            &mut |received, total| {
+                progress_calls += 1;
+                assert_eq!(total, Some(bytes.len() as u64));
+                assert!(received > 0);
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(progress_calls > 0);
+
+        let malformed = folder.0.join("malformed.bin");
+        let mut no_progress = |_, _| {};
+        let error = write_verified_stream(
+            &mut Cursor::new(bytes),
+            &malformed,
+            "not-a-sha256",
+            1024,
+            None,
+            &mut no_progress,
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid sha256"));
+        assert!(!malformed.exists());
+
+        let wrong = folder.0.join("wrong.bin");
+        let error = write_verified_stream(
+            &mut Cursor::new(bytes),
+            &wrong,
+            &"0".repeat(64),
+            1024,
+            None,
+            &mut no_progress,
+        )
+        .unwrap_err();
+        assert!(error.contains("sha256"));
+        assert!(!wrong.exists());
+
+        let overrun = folder.0.join("overrun.bin");
+        let error = write_verified_stream(
+            &mut Cursor::new(bytes),
+            &overrun,
+            &digest,
+            bytes.len() as u64 - 1,
+            None,
+            &mut no_progress,
+        )
+        .unwrap_err();
+        assert!(error.contains("exceeds"));
+        assert!(!overrun.exists());
+
+        // Only the successfully published file remains; no temporary files.
+        assert_eq!(folder_names(&folder.0), ["good.bin"]);
+    }
+
+    #[test]
+    fn malicious_tar_members_are_refused_before_extraction() {
+        let traversal = raw_tar(&[("../escape.txt", b'0', "")]);
+        assert!(
+            validate_tar_members(Cursor::new(traversal))
+                .unwrap_err()
+                .contains("unsafe archive member path")
+        );
+        let absolute = raw_tar(&[("/absolute.txt", b'0', "")]);
+        assert!(
+            validate_tar_members(Cursor::new(absolute))
+                .unwrap_err()
+                .contains("unsafe archive member path")
+        );
+        let escaping_symlink = raw_tar(&[("dir/link", b'2', "../../outside")]);
+        assert!(
+            validate_tar_members(Cursor::new(escaping_symlink))
+                .unwrap_err()
+                .contains("escapes the extraction root")
+        );
+        let absolute_symlink = raw_tar(&[("link", b'2', "/tmp/outside")]);
+        assert!(
+            validate_tar_members(Cursor::new(absolute_symlink))
+                .unwrap_err()
+                .contains("escapes the extraction root")
+        );
+        let escaping_hardlink = raw_tar(&[("link", b'1', "../outside")]);
+        assert!(
+            validate_tar_members(Cursor::new(escaping_hardlink))
+                .unwrap_err()
+                .contains("escapes the extraction root")
+        );
+        let device = raw_tar(&[("device", b'3', "")]);
+        assert!(
+            validate_tar_members(Cursor::new(device))
+                .unwrap_err()
+                .contains("unsupported archive member type")
+        );
+
+        // Internal links are still accepted.
+        let safe_symlink = raw_tar(&[("dir/link", b'2', "../other")]);
+        assert!(validate_tar_members(Cursor::new(safe_symlink)).is_ok());
+        let safe_hardlink = raw_tar(&[("dir/link", b'1', "target")]);
+        assert!(validate_tar_members(Cursor::new(safe_hardlink)).is_ok());
+
+        // The extraction path refuses the archive and writes nothing outside.
+        let folder = Folder::new("malicious-extract");
+        let archive = folder.0.join("malicious.tar.gz");
+        std::fs::write(&archive, gzip(&raw_tar(&[("../escaped.txt", b'0', "")]))).unwrap();
+        let destination = folder.0.join("stage");
+        let error = extract_archive(&archive, &destination, Compression::Gzip).unwrap_err();
+        assert!(error.contains("unsafe archive member path"));
+        assert!(!folder.0.join("escaped.txt").exists());
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn safe_archives_extract_files_and_internal_links() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut file = tar::Header::new_gnu();
+        file.set_size(7);
+        file.set_mode(0o644);
+        file.set_mtime(0);
+        file.set_cksum();
+        builder
+            .append_data(&mut file, "dir/file.txt", &b"content"[..])
+            .unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        link.set_mtime(0);
+        link.set_link_name("file.txt").unwrap();
+        link.set_cksum();
+        builder
+            .append_data(&mut link, "dir/link.txt", std::io::empty())
+            .unwrap();
+        let archive_bytes = builder.into_inner().unwrap();
+
+        let folder = Folder::new("safe-extract");
+        let archive = folder.0.join("safe.tar.gz");
+        std::fs::write(&archive, gzip(&archive_bytes)).unwrap();
+        let destination = folder.0.join("stage");
+        extract_archive(&archive, &destination, Compression::Gzip).unwrap();
+        assert_eq!(
+            std::fs::read(destination.join("dir/file.txt")).unwrap(),
+            b"content"
+        );
+        let link = destination.join("dir/link.txt");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("file.txt")
+        );
+
+        // The redirect guard also rejects downgrades and loops.
+        assert!(redirect_is_allowed("https", 0));
+        assert!(!redirect_is_allowed("http", 0));
+        assert!(!redirect_is_allowed("https", 10));
     }
 
     #[test]
