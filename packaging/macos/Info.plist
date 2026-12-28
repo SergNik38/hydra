@@ -28,6 +28,14 @@
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Hydra uses Apple Events to manage its login item and to sleep, restart, or shut down this Mac from Big Picture.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Hydra needs access to your Desktop folder to create shortcuts for your games.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Hydra needs access to your Documents folder to open files and folders you choose there.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Hydra needs access to your Downloads folder to save and open downloaded games and files.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

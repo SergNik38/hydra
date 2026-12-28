@@ -80,8 +80,9 @@ To build against preinstalled dependencies instead of vcpkg, pass
 `--prefix-path DIR_OR_CMAKE_LIST`: it sets `CMAKE_PREFIX_PATH` to that path or
 CMake list and skips the vcpkg checkout and toolchain.
 
-For a debug app bundle with local FFmpeg and dav1d dependencies,
-`packaging/macos/package.sh --debug` produces `dist/Hydra.app`.
+`packaging/macos/package.sh --debug` produces a debug `dist/Hydra.app` and
+its zip, and `packaging/macos/package.sh` produces the release versions. Both
+still link local Homebrew FFmpeg and dav1d (and their transitive dylibs).
 
 ### Sidecars
 
