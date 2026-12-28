@@ -1138,12 +1138,27 @@ fn macos_wine_process_matches(
     prefix.is_some_and(|prefix| same_macos_prefix(prefix, expected_prefix))
 }
 
+/// A native macOS game process matches a candidate only when the exact
+/// canonical executable path is equal. A `.app` bundle candidate resolves to
+/// its `Contents/MacOS` binaries; Windows executables are never native
+/// candidates. A basename or cwd alone never matches.
+fn macos_native_process_matches(process: &processes::ProcessInfo, targets: &[String]) -> bool {
+    let Some(exe) = process.exe.as_deref().filter(|exe| !exe.is_empty()) else {
+        return false;
+    };
+    processes::macos::native_candidates(targets)
+        .iter()
+        .any(|path| same_macos_executable_path(path, exe))
+}
+
 /// Stops the processes running the game. Windows matches the executable
 /// paths; Linux also takes processes in the game's folder, the AppImage, the
 /// launched pid, and (for Windows executables) the Wine process in the
-/// game's folder and prefix. On macOS a Windows executable's Wine process is
-/// closed only with both its PE executable path and matching WINEPREFIX; a
-/// pid, basename, cwd or prefix alone never closes it.
+/// game's folder and prefix. On macOS native games match exact canonical
+/// executable paths (`.app` bundles their `Contents/MacOS` binaries), and a
+/// Windows executable's Wine process is closed only with both its PE
+/// executable path and matching WINEPREFIX; a pid, basename, cwd or prefix
+/// alone never closes it.
 pub fn close_game(db: &Db, shop: &str, object_id: &str) {
     let key = format!("{shop}:{object_id}");
     let Some(game) = db.get_in::<Value>(keys::GAMES, &key) else {
@@ -1259,14 +1274,15 @@ pub fn close_game(db: &Db, shop: &str, object_id: &str) {
                         let match_cwd = !target.is_broad_directory(home.as_str());
                         references(p, target, match_cwd)
                     })
+            } else if cfg!(target_os = "macos") {
+                macos_native_process_matches(p, &targets)
+                    || mac_wine_expected_prefix.as_deref().is_some_and(|prefix| {
+                        macos_wine_process_matches(p, &mac_wine_targets, prefix)
+                    })
             } else {
                 targets
                     .iter()
                     .any(|target| p.exe.as_deref().is_some_and(|exe| same_path(exe, target)))
-                    || (cfg!(target_os = "macos")
-                        && mac_wine_expected_prefix.as_deref().is_some_and(|prefix| {
-                            macos_wine_process_matches(p, &mac_wine_targets, prefix)
-                        }))
             };
             let launched = linux
                 && Some(p.pid) == launched_pid
@@ -1388,17 +1404,15 @@ pub fn same_path(a: &str, b: &str) -> bool {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod mac_wine_close_tests {
+mod macos_close_tests {
     use super::*;
 
     struct Folder(PathBuf);
 
     impl Folder {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "hydra-macos-wine-close-{name}-{}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("hydra-macos-close-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Folder(path)
@@ -1428,6 +1442,155 @@ mod mac_wine_close_tests {
             environ,
             ..processes::ProcessInfo::default()
         }
+    }
+
+    fn native_process(executable: Option<&str>) -> processes::ProcessInfo {
+        processes::ProcessInfo {
+            pid: 43,
+            name: "Game".into(),
+            exe: executable.map(str::to_string),
+            ..processes::ProcessInfo::default()
+        }
+    }
+
+    fn fixture_app(folder: &Folder, name: &str, binaries: &[&str]) -> PathBuf {
+        let app = folder.0.join(name);
+        let macos = app.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        for binary in binaries {
+            std::fs::write(macos.join(binary), b"").unwrap();
+        }
+        app
+    }
+
+    #[test]
+    fn mac_native_close_maps_an_app_bundle_to_its_inner_binary() {
+        let folder = Folder::new("native-bundle");
+        let app = fixture_app(&folder, "Game.app", &["Game", "helper"]);
+        let binaries = app.join("Contents").join("MacOS");
+        let inner = binaries.join("Game");
+        let companion = binaries.join("helper");
+        let app = app.to_string_lossy().into_owned();
+        let inner = inner.to_string_lossy().into_owned();
+        let companion = companion.to_string_lossy().into_owned();
+
+        assert!(macos_native_process_matches(
+            &native_process(Some(&inner)),
+            std::slice::from_ref(&app)
+        ));
+        // Only the binary named after the bundle is expanded.
+        assert!(!macos_native_process_matches(
+            &native_process(Some(&companion)),
+            &[app.clone()]
+        ));
+        // The bundle directory itself is not the process executable.
+        assert!(!macos_native_process_matches(
+            &native_process(Some(&app)),
+            &[app]
+        ));
+    }
+
+    #[test]
+    fn mac_native_close_rejects_wrong_app_binary_and_missing_contents() {
+        let folder = Folder::new("native-wrong");
+        let game = fixture_app(&folder, "Game.app", &["Game"]);
+        let other = fixture_app(&folder, "Other.app", &["Game"]);
+        let game_inner = game
+            .join("Contents")
+            .join("MacOS")
+            .join("Game")
+            .to_string_lossy()
+            .into_owned();
+        let other_inner = other
+            .join("Contents")
+            .join("MacOS")
+            .join("Game")
+            .to_string_lossy()
+            .into_owned();
+        let game_app = game.to_string_lossy().into_owned();
+
+        // The same binary name in another bundle is not this game.
+        assert!(!macos_native_process_matches(
+            &native_process(Some(&other_inner)),
+            &[game_app.clone()]
+        ));
+        // The same binary name in another directory is not this game either.
+        let other_path = "/Applications/Other/Game".to_string();
+        assert!(!macos_native_process_matches(
+            &native_process(Some(&game_inner)),
+            std::slice::from_ref(&other_path)
+        ));
+
+        let missing = folder.0.join("Missing.app");
+        let missing_inner = missing
+            .join("Contents")
+            .join("MacOS")
+            .join("Missing")
+            .to_string_lossy()
+            .into_owned();
+        assert!(!macos_native_process_matches(
+            &native_process(Some(&missing_inner)),
+            &[missing.to_string_lossy().into_owned()]
+        ));
+
+        let no_contents = folder.0.join("NoContents.app");
+        std::fs::create_dir_all(&no_contents).unwrap();
+        let no_contents_inner = no_contents
+            .join("Contents")
+            .join("MacOS")
+            .join("NoContents")
+            .to_string_lossy()
+            .into_owned();
+        assert!(!macos_native_process_matches(
+            &native_process(Some(&no_contents_inner)),
+            &[no_contents.to_string_lossy().into_owned()]
+        ));
+    }
+
+    #[test]
+    fn mac_native_close_keeps_plain_binaries_and_excludes_wine_targets() {
+        let plain = "/Applications/Games/Plain/plain".to_string();
+        assert!(macos_native_process_matches(
+            &native_process(Some(&plain)),
+            std::slice::from_ref(&plain)
+        ));
+
+        // A Windows executable is never a native candidate, even when its
+        // path happens to equal the process's reported executable.
+        let wine = "/Games/Demo/Game.exe".to_string();
+        assert!(!macos_native_process_matches(
+            &native_process(Some(&wine)),
+            std::slice::from_ref(&wine)
+        ));
+        // Nor does the Wine loader host executable match the game's PE path.
+        assert!(!macos_native_process_matches(
+            &native_process(Some("/Applications/Wine/bin/wine64")),
+            std::slice::from_ref(&wine)
+        ));
+        // Missing executable evidence never matches.
+        assert!(!macos_native_process_matches(
+            &native_process(None),
+            std::slice::from_ref(&plain)
+        ));
+    }
+
+    #[test]
+    fn mac_native_close_accepts_a_canonical_bundle_alias() {
+        let folder = Folder::new("native-alias");
+        let app = fixture_app(&folder, "Real.app", &["Game"]);
+        let alias = folder.0.join("Alias.app");
+        std::os::unix::fs::symlink(&app, &alias).unwrap();
+        let real_inner = app
+            .join("Contents")
+            .join("MacOS")
+            .join("Game")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(macos_native_process_matches(
+            &native_process(Some(&real_inner)),
+            &[alias.to_string_lossy().into_owned()]
+        ));
     }
 
     #[test]
