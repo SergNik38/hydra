@@ -8,6 +8,14 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
+// The web-profile layout is unsupported on macOS for now; this no-op backend
+// keeps the platform-independent `web_profile` module compiling there (see
+// macos.rs). `web_profile::enabled()` is false on macOS, so it is never used.
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
 use reqwest::Url;
 
 fn origin_of(url: &str) -> String {

@@ -56,7 +56,16 @@ pub fn prepare() {
 }
 
 fn configured() -> bool {
-    !hydra_core::config::web_url().is_empty()
+    // The web-profile layout is unsupported on macOS for now (no WKWebView
+    // backend); the Profile page always uses the native GPUI layout there.
+    #[cfg(target_os = "macos")]
+    {
+        return false;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        !hydra_core::config::web_url().is_empty()
+    }
 }
 
 pub fn enabled() -> bool {
