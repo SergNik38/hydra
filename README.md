@@ -46,7 +46,7 @@ Most of the Hydra experience is still here: catalogue, library, downloads, achie
    xattr -dr com.apple.quarantine /Applications/Hydra.app
    ```
 
-The current app is not self-contained: it loads FFmpeg and dav1d from Homebrew, so those packages are required on the Mac that runs it (see [Building from source](#building-from-source)).
+The release package is self-contained: it bundles its FFmpeg and dav1d libraries, so those Homebrew packages are not required on the Mac that runs it.
 
 The first Windows game starts a one-time download of the Wine runtime and its components (see [Requirements](#requirements)).
 
@@ -54,15 +54,15 @@ Releases are published from this fork. The Releases page can still list older v4
 
 ## Requirements
 
-- macOS 13 Ventura or later, on an Intel or Apple Silicon Mac.
-- On Apple Silicon, Rosetta 2 for Windows games (the Wine runtime is x86_64):
+- macOS 13 Ventura or later. The current v5 release is x86_64: it runs natively on Intel and under Rosetta 2 on Apple Silicon.
+- On Apple Silicon, Rosetta 2 is required for the x86_64 app and its Windows game runtime:
 
   ```bash
   softwareupdate --install-rosetta --agree-to-license
   ```
 
 - An internet connection. The first Windows game downloads the Wine runtime and components: about 215 MiB in total (Wine Staging 11.18 is ~184 MiB, DXVK ~2.7 MiB, Visual C++/OpenAL redistributables ~28.5 MiB). An existing v4 managed runtime is reused when its version matches.
-- For local builds: Xcode Command Line Tools, Rust 1.85 or newer, Homebrew `ffmpeg` and `pkg-config`, and CMake 3.24+ for the torrent bridge. See [Building from source](#building-from-source).
+- For local builds: Xcode Command Line Tools, Rust 1.85 or newer, CMake 3.24+, and `pkg-config`; self-contained packaging also needs the media dependency build tools listed under [Building from source](#building-from-source).
 
 ## Data and migration
 
@@ -82,7 +82,7 @@ Only the database and local storage are imported. Sessions kept by Electron's em
 | Area | Status |
 |---|---|
 | Intel (x86_64) | ✅ Builds and runs on Intel (development host) |
-| Apple Silicon (arm64) | ⚠️ Target is supported by the code and build scripts but has not been verified on Apple Silicon hardware. Needs Rosetta 2 for Windows games |
+| Apple Silicon (arm64) | ⚠️ The current v5 release is x86_64 and runs under Rosetta 2; a native arm64 build is not yet released or tested |
 | Windows games via Wine | ✅ Managed Wine Staging 11.18, per-game prefixes, DXVK and Visual C++/OpenAL redistributables |
 | Windows installers | ✅ `setup.exe` runs through the managed Wine, with the installed game found afterwards |
 | Launch, Stop and playtime | ✅ Windows games and native `.app` games |
@@ -91,7 +91,7 @@ Only the database and local storage are imported. Sessions kept by Electron's em
 | v4 data migration | ⚠️ Database, local storage, Wine runtime and prefixes carry over. Steam web sessions and encrypted emulator credentials do not; sign in again if prompted |
 | Profile page | ⚠️ Native GPUI Profile layout. Upstream's embedded web-profile layout is disabled on macOS |
 | Screenshots, custom notification cards | ❌ Screen capture/hotkey, custom in-app achievement cards and click actions on notifications are not ported yet |
-| Distribution | ⚠️ The zip is not self-contained yet: FFmpeg and dav1d from Homebrew are required on the Mac that runs it |
+| Distribution | ✅ Self-contained x64 zip: FFmpeg 8.1.2 (LGPL 2.1+) and dav1d 1.5.3 are bundled; ad-hoc signed |
 | Windows compatibility | ⚠️ Depends on the game. Games with kernel-level anti-cheat do not work. |
 | Epic Games Store | ⚠️ Unbundled and untested on macOS. Sign-in and import require a macOS Legendary build that the packaging does not fetch; managed Epic installs and launches are not supported on macOS. |
 | In-game overlay | ❌ Not available on macOS; the overlay is implemented for Windows and Linux only. |
@@ -107,6 +107,9 @@ No. It is an unofficial community fork focused on macOS, maintained in [SergNik3
 
 **Do I need to install Wine, CrossOver or Whisky?**
 No. Hydra downloads and manages its own Wine runtime and prefixes. You only need Rosetta 2 on Apple Silicon.
+
+**Do I need Homebrew?**
+No. The release package bundles its FFmpeg and dav1d libraries. Homebrew is only needed when building Hydra from source.
 
 **Where does Hydra keep my data, Wine and game prefixes?**
 In `~/Library/Application Support/hydralauncher-native/`; see [Data and migration](#data-and-migration). The v4 database is imported once and left in place.
@@ -125,7 +128,7 @@ Requirements:
 
 - Xcode Command Line Tools: `xcode-select --install`
 - Rust 1.85 or newer (edition 2024), installed with [rustup](https://rustup.rs)
-- Homebrew packages: `brew install ffmpeg pkg-config cmake`
+- Homebrew packages: `brew install pkg-config cmake nasm meson ninja` to build the bundled LGPL FFmpeg/dav1d; for a development build with the system FFmpeg also install `ffmpeg`
 - Git, curl, tar, unzip and zip for the torrent bridge's first vcpkg build
 
 ```bash
@@ -140,6 +143,14 @@ The bridge script downloads vcpkg and its dependency sources on the first run. I
 
 `.env` is read at compile time; rebuild after changing it.
 
+For a self-contained release package, build the pinned LGPL FFmpeg and dav1d libraries once:
+
+```bash
+bash tools/package/build-media-deps-macos.sh
+```
+
+This downloads and builds FFmpeg 8.1.2 and dav1d 1.5.3 into `~/.cache/hydra/media-macos-<arch>` with a macOS 13.0 deployment target. Use `--prefix DIR` or `HYDRA_MEDIA_PREFIX` for another location.
+
 To build an app bundle:
 
 ```bash
@@ -147,9 +158,11 @@ packaging/macos/package.sh --debug    # debug profile -> dist/Hydra.app and zip
 packaging/macos/package.sh            # release profile -> dist/Hydra.app and zip
 ```
 
+`package.sh` uses the media prefix above; pass `--media-prefix DIR` to point at another one. If the prefix is missing, it fails and asks you to run `build-media-deps-macos.sh` first.
+
 `packaging/macos/package.sh` is the release packaging path; run it without `--debug` for a release-profile bundle. It builds for the host architecture only and produces `dist/Hydra.app` plus `dist/Hydra-<version>-<arch>.zip`, where `<arch>` is `x64` on Intel and `arm64` on Apple Silicon. The zip is made with `ditto -c -k --keepParent` and contains `Hydra.app` with its signature, symlinks and extended attributes. The script refuses to overwrite an existing app or zip. It copies the torrent bridge, 7-Zip and license notices into the app and ad-hoc signs it. A macOS Legendary is bundled only if you provide a matching local `legendary/darwin/<arch>/legendary`; otherwise Epic is unavailable.
 
-The app is not self-contained yet: both profiles still link the Homebrew FFmpeg and dav1d and their transitive dylibs, which are not copied into the bundle. `tools/bundle.sh` and `cargo run` use the same libraries. Bundle these libraries (and their licenses) before distributing the app to a Mac without the matching Homebrew installs.
+The packaged app is self-contained: `package.sh` links against the media prefix, copies its FFmpeg and dav1d dylibs into `Contents/Frameworks`, rewrites their run paths, and copies the LGPL/BSD license texts into the bundle. It then verifies that every non-system dylib resolves inside `Hydra.app`, so the app does not use Homebrew libraries at runtime. `cargo run` and `tools/bundle.sh` are development helpers and may still load the system/Homebrew libraries; they are not release packages.
 
 ## Contributing
 
@@ -165,4 +178,4 @@ The managed Wine runtime is based on [Gcenx's macOS Wine builds](https://github.
 
 Hydra 5 is licensed under the [Apache License 2.0 with the Commons Clause](LICENSE): you may use, modify and share it, but you may not sell it. Upstream versions published before the license change remain under the MIT License. This fork follows the same license.
 
-Some bundled components keep their own licenses. [NOTICE](NOTICE) lists them, and the app bundle carries the license texts in `Contents/Resources/licenses/`.
+Some bundled components keep their own licenses. [NOTICE](NOTICE) lists them, and the app bundle carries the license texts in `Contents/Resources/licenses/`. The bundled FFmpeg is LGPL 2.1 or later and dav1d is BSD-2-Clause; their license notices are included in the app.

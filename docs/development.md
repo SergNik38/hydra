@@ -24,9 +24,12 @@ locale files.
     `dav1d`, and LLVM (for FFmpeg's bindings); `tools/env-windows.ps1` puts
     them on the path.
   - Linux: see "Building on Linux" below.
-  - macOS: `brew install ffmpeg pkg-config`, plus Xcode Command Line Tools
-    and CMake 3.24+ (or let the bridge script fetch CMake through vcpkg) for
-    the native torrent bridge.
+  - macOS: for development builds, `brew install ffmpeg pkg-config`; for a
+    self-contained release, `brew install pkg-config nasm meson ninja` and
+    run `tools/package/build-media-deps-macos.sh`, which builds LGPL FFmpeg
+    8.1.2 and dav1d 1.5.3 into a private prefix. Xcode Command Line Tools
+    and CMake 3.24+ (or let the bridge script fetch CMake through vcpkg) are
+    needed for the native torrent bridge.
 - The API URLs and analytics settings at build time: copy [`.env.example`](../.env.example) to `.env`
   (gitignored) and fill it in, or set the variables in the environment.
   hydra-core, hydra-gpui and hydra-update read them when they compile, so
@@ -80,9 +83,27 @@ To build against preinstalled dependencies instead of vcpkg, pass
 `--prefix-path DIR_OR_CMAKE_LIST`: it sets `CMAKE_PREFIX_PATH` to that path or
 CMake list and skips the vcpkg checkout and toolchain.
 
+For a self-contained package, build the pinned LGPL media dependencies first:
+
+```sh
+bash tools/package/build-media-deps-macos.sh
+```
+
+This builds LGPL FFmpeg 8.1.2 and dav1d 1.5.3 into
+`~/.cache/hydra/media-macos-<arch>` with a macOS 13.0 deployment target. Pass
+`--prefix DIR` or set `HYDRA_MEDIA_PREFIX` to use another prefix; the script
+also writes the license texts. `cargo build -p hydra-gpui` still works for
+quick development builds against Homebrew's FFmpeg when its `pkg-config`
+files are available.
+
 `packaging/macos/package.sh --debug` produces a debug `dist/Hydra.app` and
-its zip, and `packaging/macos/package.sh` produces the release versions. Both
-still link local Homebrew FFmpeg and dav1d (and their transitive dylibs).
+its zip, and `packaging/macos/package.sh` produces the release versions. The
+packager uses the media prefix (default
+`~/.cache/hydra/media-macos-<arch>`, overridden by `HYDRA_MEDIA_PREFIX` or
+`--media-prefix DIR`), bundles the FFmpeg/dav1d dylibs and license texts,
+rewrites run paths, signs the app, and checks that no runtime dependency
+points outside the app or macOS. `tools/bundle.sh` remains a development-only
+app bundle and may still load Homebrew libraries.
 
 ### Sidecars
 
@@ -107,7 +128,7 @@ Without Legendary the app runs; Epic says what is missing.
 cargo run -p hydra-gpui                                   # target/debug/hydra
 cargo run -p hydra-gpui -- --path /game/steam/1091500     # open a route
 cargo run -p hydra-gpui -- --locale pt-BR --size 1440x900
-tools/bundle.sh                                           # macOS .app (dev build)
+tools/bundle.sh                                           # macOS .app (dev only, may use Homebrew FFmpeg)
 tools/package/package-linux.sh                            # release AppImage
 ```
 

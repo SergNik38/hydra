@@ -41,7 +41,10 @@ Hydra executable.
   BSD-2-Clause, with vcpkg's copyright file for every DLL from vcpkg
   (licenses/<port>-copyright.txt). Linux: FFmpeg 8.0.1 under
   LGPL-2.1-or-later, built by tools/package/build-ffmpeg-linux.sh
-  (licenses/FFmpeg-NOTICE.txt and FFmpeg-LGPL-2.1.txt).
+  (licenses/FFmpeg-NOTICE.txt and FFmpeg-LGPL-2.1.txt). macOS: FFmpeg 8.1.2
+  under LGPL-2.1-or-later and dav1d 1.5.3 under BSD-2-Clause, built by
+  tools/package/build-media-deps-macos.sh (licenses/FFmpeg-NOTICE.txt,
+  FFmpeg-LGPL-2.1.txt and dav1d-COPYING.txt).
 - The torrent bridge's libraries (crates/hydra-torrent/bridge/prebuilt/):
   libtorrent (BSD-3-Clause, with some files under the other terms listed
   there), usrsctp (BSD-3-Clause), Boost (BSL-1.0), OpenSSL (Apache-2.0),
