@@ -133,20 +133,29 @@ impl Handles {
     }
 }
 
-/// The game's effective Wine prefix (Linux only).
+/// The game's effective Wine prefix (Linux and macOS).
 fn wine_prefix(db: &Db, game: Option<&Map<String, Value>>, object_id: &str) -> Option<PathBuf> {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return None;
     }
     let prefs: Option<Map<String, Value>> = db.get(keys::USER_PREFERENCES);
     let roots = hydra_launch::wine::Roots::current()?;
-    hydra_launch::wine::effective_prefix(
+    let prefix = hydra_launch::wine::effective_prefix(
         &roots,
         prefs.as_ref(),
         game.and_then(|g| g.get("winePrefixPath"))
             .and_then(Value::as_str),
         Some(object_id),
-    )
+    )?;
+    if cfg!(target_os = "macos") {
+        // Same canonical prefix launch_game's compatibility_context uses.
+        Some(hydra_launch::wine::resolve_prefix_path(
+            &prefix.to_string_lossy(),
+            &hydra_launch::wine::home(),
+        ))
+    } else {
+        Some(prefix)
+    }
 }
 
 /// Merge the installer fields into the download.
@@ -519,6 +528,40 @@ fn spawn_tracked(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn execute_installer(path: &Path, run: &Arc<Run>) -> LaunchResult {
+    if hydra_core::test_mode::block("installer run") {
+        let _ = (path, run);
+        return (false, false);
+    }
+    let Some(prefix) = run.wine_prefix.as_ref() else {
+        log::error!("Could not run {}: no Wine prefix on macOS", path.display());
+        return (false, false);
+    };
+    let wine_binary = match hydra_launch::mac_wine::prepare_prefix(prefix) {
+        Ok(binary) => binary,
+        Err(error) => {
+            log::error!("Failed to prepare the macOS Wine runtime for the game installer: {error}");
+            return (false, false);
+        }
+    };
+    let mut wine = hydra_core::process::command(&wine_binary);
+    wine.arg(path);
+    if let Some(dir) = path.parent() {
+        wine.current_dir(dir);
+    }
+    wine.env("WINEPREFIX", prefix);
+    hydra_launch::restore_startup_environment(&mut wine);
+    let exit_run = run.clone();
+    match spawn_tracked(wine, move |code| exit_run.on_exit(code)) {
+        Ok(()) => tracked_launch(path, "with the macOS Wine runtime"),
+        Err(error) => {
+            log::error!("Failed to execute game installer with the macOS Wine runtime: {error}");
+            (false, false)
+        }
+    }
+}
+
 #[cfg(windows)]
 fn execute_installer(path: &Path, run: &Arc<Run>) -> LaunchResult {
     if hydra_core::test_mode::block("installer run") {
@@ -726,7 +769,9 @@ pub(crate) fn open_game_installer(handles: Handles, shop: &str, object_id: &str)
                 .as_ref(),
         ),
     );
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    let (launched, tracked) = execute_installer(&installer_path, &run);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let (launched, tracked) = open_untracked(&installer_path);
     if !launched || !tracked {
         release_running(&key, started_at);

@@ -17,6 +17,8 @@ pub mod batch;
 mod galaxy;
 pub mod launcher_status;
 pub mod linux_match;
+#[cfg(target_os = "macos")]
+pub mod mac_wine;
 pub mod overlay;
 pub mod power_save;
 #[cfg(windows)]
@@ -609,6 +611,48 @@ fn launch_with_wine(
     }
 }
 
+/// `wine <exe>` on macOS with the managed runtime and prefix.
+#[cfg(target_os = "macos")]
+fn launch_windows_binary_on_macos(
+    key: &str,
+    executable: &str,
+    wine_binary: &Path,
+    prefix: &Path,
+    launch_options: Option<&str>,
+    overlay: Option<&overlay::Prepared>,
+) -> Result<u32, String> {
+    let wine = wine_binary.to_string_lossy();
+    let resolved = args::resolve_launch_command(
+        wine.as_ref(),
+        &[executable.to_string()],
+        launch_options,
+        &[],
+    );
+    let mut command = hydra_core::process::command(&resolved.command);
+    restore_startup_environment(&mut command);
+    command
+        .args(&resolved.args)
+        .current_dir(working_directory(executable))
+        .env("WINEPREFIX", prefix)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match overlay {
+        Some(prepared) => command.envs(prepared.environment()),
+        None => command.envs(overlay::disabled_environment()),
+    };
+    command.envs(&resolved.env);
+    command.envs(overlay::preload_environment(
+        overlay.and_then(overlay::Prepared::preload),
+        &resolved.env,
+    ));
+    spawn_detached(command).map_err(|error| {
+        let message = format!("Failed to launch game with Wine: {error}");
+        log::error!("{key}: {message}");
+        message
+    })
+}
+
 /// The outcome of `launch_game`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Launch {
@@ -770,6 +814,55 @@ pub fn launch_game(
             // The launch below
             steam_protocol::Dispatch::Fallback(()) => {}
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    if is_windows_executable(executable) {
+        let context = compatibility_context(game, prefs, object_id);
+        let Some(prefix) = context.wine_prefix else {
+            let message = "Wine prefix is not available".to_string();
+            launcher_status::report_umu(&key, launcher_status::UmuStatus::Failed(message.clone()));
+            return Err(message);
+        };
+        log::info!(
+            "Launching {key} with the macOS Wine runtime: prefix {:?}",
+            prefix
+        );
+        let wine_binary = match mac_wine::prepare_prefix(&prefix) {
+            Ok(binary) => binary,
+            Err(error) => {
+                log::error!("Failed to prepare the macOS Wine runtime for {key}: {error}");
+                launcher_status::report_umu(
+                    &key,
+                    launcher_status::UmuStatus::Failed(error.clone()),
+                );
+                return Err(error);
+            }
+        };
+        let pid = match launch_windows_binary_on_macos(
+            &key,
+            executable,
+            &wine_binary,
+            &prefix,
+            launch_options,
+            overlay.as_ref(),
+        ) {
+            Ok(pid) => pid,
+            Err(error) => {
+                launcher_status::report_umu(
+                    &key,
+                    launcher_status::UmuStatus::Failed(error.clone()),
+                );
+                return Err(error);
+            }
+        };
+        launcher_status::report_umu(&key, launcher_status::UmuStatus::Ready);
+        power_save::mark_compatibility_launch_started(&key);
+        if let Some(overlay) = overlay {
+            overlay.started(Some(pid));
+        }
+        watcher::remember_launched_pid(&key, pid);
+        return Ok(Launch::Started(Some(pid)));
     }
 
     if cfg!(target_os = "linux") && is_windows_executable(executable) {
