@@ -99,12 +99,15 @@ pub fn is_game_running(game: &GameId) -> bool {
             .is_some_and(|port| hydra_emulators::recompilation::is_running(&port))
 }
 
-/// The cloud save half of a launch's Linux compatibility setup: a Windows
-/// executable on Linux, with a v2 sync due, gets its Wine prefix made ready
-/// for the restore first (umu-run createprefix, the launcher window showing
-/// its progress). Managed Epic installs and other launches pass through.
-fn prepare_linux_compatibility(ctx: &Ctx, id: &GameId, executable: &str) -> PreparedPrefix {
-    if !cfg!(target_os = "linux") || !executable.to_lowercase().ends_with(".exe") {
+/// The cloud save half of a launch's Wine compatibility setup: a Windows
+/// executable on Linux or macOS, with a v2 sync due, gets its Wine prefix
+/// made ready for the restore first (umu-run createprefix on Linux, managed
+/// Wine on macOS; the launcher window shows its progress). Managed Epic
+/// installs and other launches pass through.
+fn prepare_wine_compatibility(ctx: &Ctx, id: &GameId, executable: &str) -> PreparedPrefix {
+    if !cfg!(any(target_os = "linux", target_os = "macos"))
+        || !executable.to_lowercase().ends_with(".exe")
+    {
         return PreparedPrefix::default();
     }
     // A Steam install comes first: its executable runs in the library's
@@ -162,13 +165,20 @@ fn prepare_linux_compatibility(ctx: &Ctx, id: &GameId, executable: &str) -> Prep
         ctx,
         prefix.as_deref(),
         |prefix| {
-            hydra_launch::umu::prepare_prefix(
-                std::path::Path::new(prefix),
-                compat.proton_path.as_deref(),
-                Some(&id.object_id),
-                Some(&status_key),
-                compat.proton_log,
-            )
+            #[cfg(target_os = "macos")]
+            {
+                prepare_macos_prefix(prefix, &status_key)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                hydra_launch::umu::prepare_prefix(
+                    std::path::Path::new(prefix),
+                    compat.proton_path.as_deref(),
+                    Some(&id.object_id),
+                    Some(&status_key),
+                    compat.proton_log,
+                )
+            }
         },
         |prefix| {
             hydra_launch::wine::resolve_prefix_path(prefix, &hydra_launch::wine::home())
@@ -176,6 +186,28 @@ fn prepare_linux_compatibility(ctx: &Ctx, id: &GameId, executable: &str) -> Prep
                 .into_owned()
         },
     )
+}
+
+/// macOS: manage Wine and make the game's prefix ready for the restore, with
+/// the launcher window's compatibility statuses.
+#[cfg(target_os = "macos")]
+fn prepare_macos_prefix(prefix: &str, status_key: &str) -> Result<(), String> {
+    use hydra_launch::launcher_status::{UmuStatus, report_umu};
+
+    if hydra_core::test_mode::block("macOS Wine prefix preparation") {
+        return Ok(());
+    }
+    report_umu(status_key, UmuStatus::Progress(None));
+    match hydra_launch::mac_wine::prepare_prefix(std::path::Path::new(prefix)) {
+        Ok(_) => {
+            report_umu(status_key, UmuStatus::Ready);
+            Ok(())
+        }
+        Err(error) => {
+            report_umu(status_key, UmuStatus::Failed(error.clone()));
+            Err(error)
+        }
+    }
 }
 
 /// The v2 post-exit upload on close, then the save stats, which read the
@@ -244,7 +276,7 @@ pub fn gate_launch(
     let id = GameId::new(shop, object_id);
     let mut launch = Some(launch);
     let gated = hydra_cloud_save::sync::run_with_launch_gate(&id, || {
-        let prepared = prepare_linux_compatibility(&ctx, &id, executable_path);
+        let prepared = prepare_wine_compatibility(&ctx, &id, executable_path);
         match hydra_cloud_save::launch::before_launch_prepared(
             &ctx,
             &id,
