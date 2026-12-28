@@ -312,7 +312,7 @@ pub fn installer_target_directories(
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let directories = if cfg!(windows) {
         windows_target_directories(download_path, &env)
-    } else if cfg!(target_os = "linux") {
+    } else if cfg!(any(target_os = "linux", target_os = "macos")) {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
@@ -496,4 +496,29 @@ pub fn is_installer_process(
         || (process_name.chars().count() >= LINUX_PROCESS_NAME_LIMIT
             && installer_name.starts_with(&process_name));
     runs_through_wine && name_matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn installer_targets_include_the_games_wine_prefix() {
+        let prefix = std::env::temp_dir().join("hydra-installer-wine-prefix-test");
+        let targets = installer_target_directories("", Some(&prefix));
+        for folder in [
+            "drive_c",
+            "drive_c/Games",
+            "drive_c/GOG Games",
+            "drive_c/Program Files",
+            "drive_c/Program Files (x86)",
+        ] {
+            assert!(
+                targets.contains(&prefix.join(folder)),
+                "missing {} in {targets:?}",
+                prefix.join(folder).display()
+            );
+        }
+    }
 }

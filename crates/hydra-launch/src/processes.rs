@@ -11,6 +11,8 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::linux_match::LinuxProcess;
 
+pub(crate) mod macos;
+
 /// The Linux process evidence (bounded /proc reads, an allowlisted
 /// environment), shared with hydra-capture.
 #[cfg(target_os = "linux")]
@@ -85,12 +87,31 @@ pub(crate) fn sysinfo_list() -> Vec<ProcessInfo> {
         .values()
         .filter(|p| p.thread_kind().is_none())
         .map(|p| {
-            let name = p.name().to_string_lossy().into_owned();
+            let mut name = p.name().to_string_lossy().into_owned();
+            let exe = {
+                #[cfg(target_os = "macos")]
+                {
+                    macos::process_executable_path(p.pid().as_u32())
+                        .or_else(|| p.exe().map(|e| e.to_string_lossy().into_owned()))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    p.exe().map(|e| e.to_string_lossy().into_owned())
+                }
+            };
+            if name.is_empty() && cfg!(target_os = "macos") {
+                name = exe
+                    .as_deref()
+                    .and_then(|path| std::path::Path::new(path).file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+            let cwd = p.cwd().map(|c| c.to_string_lossy().into_owned());
             let mut info = ProcessInfo {
                 pid: p.pid().as_u32(),
                 parent_pid: p.parent().map(|pid| pid.as_u32()),
-                exe: p.exe().map(|e| e.to_string_lossy().into_owned()),
-                cwd: p.cwd().map(|c| c.to_string_lossy().into_owned()),
+                exe,
+                cwd,
                 ..ProcessInfo::default()
             };
             #[cfg(target_os = "linux")]
@@ -104,6 +125,20 @@ pub(crate) fn sysinfo_list() -> Vec<ProcessInfo> {
                 info.pe_executable_path = inspection.pe_executable_path;
                 info.inspection_complete = Some(inspection.complete);
             }
+            #[cfg(target_os = "macos")]
+            {
+                let inspection = macos::inspect_process(
+                    p.pid().as_u32(),
+                    info.exe.as_deref().map(|path| std::path::Path::new(path)),
+                    &name,
+                    info.cwd.as_deref().map(|path| std::path::Path::new(path)),
+                );
+                if let Some(prefix) = inspection.wine_prefix {
+                    info.environ.insert("WINEPREFIX".to_string(), prefix);
+                }
+                info.wine_prefix_path = inspection.wine_prefix_path;
+                info.pe_executable_path = inspection.pe_executable_path;
+            }
             info.name = name;
             info
         })
@@ -112,11 +147,21 @@ pub(crate) fn sysinfo_list() -> Vec<ProcessInfo> {
     processes
 }
 
-/// The path a process is filed under: the exe on Windows, cwd + name
-/// elsewhere.
+/// The path a process is filed under: the true exe path on Windows and
+/// macOS, cwd + name on Linux.
 fn map_value(p: &ProcessInfo) -> Option<String> {
     let value = if cfg!(windows) {
         p.exe.clone()
+    } else if cfg!(target_os = "macos") {
+        p.exe.clone().filter(|value| !value.is_empty()).or_else(|| {
+            let cwd = p.cwd.as_deref().filter(|value| !value.is_empty())?;
+            Some(
+                std::path::Path::new(cwd)
+                    .join(&p.name)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
     } else {
         Some(
             std::path::Path::new(p.cwd.as_deref().unwrap_or_default())
@@ -159,12 +204,31 @@ pub fn wine_prefix_map(processes: &[ProcessInfo]) -> HashMap<String, String> {
 /// The Linux matching view. AppImage paths are canonicalized
 /// and lowercased; the Steam compat path keeps its canonical case.
 pub fn linux_processes(processes: &[ProcessInfo]) -> Vec<LinuxProcess> {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Vec::new();
+    }
+    let paths = crate::linux_match::PathCache::global();
+    if cfg!(target_os = "macos") {
+        return processes
+            .iter()
+            .filter(|p| !p.name.is_empty() && map_value(p).is_some())
+            .map(|p| LinuxProcess {
+                name: p.name.to_lowercase(),
+                cwd: p.cwd.as_deref().unwrap_or_default().to_lowercase(),
+                exe: p.exe.as_deref().unwrap_or_default().to_lowercase(),
+                pid: p.pid,
+                app_image_path: None,
+                steam_compat_data_path: None,
+                wine_prefix_path: p.wine_prefix_path.clone().or_else(|| {
+                    p.env("WINEPREFIX")
+                        .map(|path| paths.canonical_directory(path))
+                }),
+                pe_executable_path: p.pe_executable_path.as_deref().map(str::to_lowercase),
+            })
+            .collect();
     }
     let mut app_images: HashMap<&str, String> = HashMap::new();
     let mut compat_prefixes: HashMap<&str, String> = HashMap::new();
-    let paths = crate::linux_match::PathCache::global();
     processes
         .iter()
         .filter(|p| !p.name.is_empty() && map_value(p).is_some())
@@ -304,4 +368,60 @@ pub fn kill_hard(pid: u32) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn process_map_uses_the_true_macos_executable_path() {
+        let process = ProcessInfo {
+            pid: 10,
+            name: "Game".into(),
+            exe: Some("/Applications/Demo.app/Contents/MacOS/Game".into()),
+            cwd: Some("/".into()),
+            ..ProcessInfo::default()
+        };
+        let map = process_map(&[process]);
+        assert_eq!(
+            map.get("game")
+                .and_then(|paths| paths.iter().next())
+                .map(String::as_str),
+            Some("/Applications/Demo.app/Contents/MacOS/Game")
+        );
+    }
+
+    #[test]
+    fn linux_processes_on_macos_uses_only_wineprefix_and_pe_evidence() {
+        let process = ProcessInfo {
+            pid: 11,
+            name: "Game.exe".into(),
+            exe: Some("/opt/wine/bin/wine64".into()),
+            cwd: Some("/Games/Demo".into()),
+            environ: HashMap::from([
+                (
+                    "WINEPREFIX".into(),
+                    "/hydra-test-prefix-does-not-exist/demo".into(),
+                ),
+                ("APPIMAGE".into(), "/tmp/AppImage".into()),
+                ("STEAM_COMPAT_DATA_PATH".into(), "/tmp/steam".into()),
+                ("OTHER_SECRET".into(), "secret".into()),
+            ]),
+            pe_executable_path: Some("/Games/Demo/Game.EXE".into()),
+            ..ProcessInfo::default()
+        };
+        let list = linux_processes(&[process]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].wine_prefix_path.as_deref(),
+            Some("/hydra-test-prefix-does-not-exist/demo")
+        );
+        assert_eq!(list[0].steam_compat_data_path, None);
+        assert_eq!(list[0].app_image_path, None);
+        assert_eq!(
+            list[0].pe_executable_path.as_deref(),
+            Some("/games/demo/game.exe")
+        );
+    }
 }

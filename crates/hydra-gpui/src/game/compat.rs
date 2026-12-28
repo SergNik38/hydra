@@ -73,6 +73,18 @@ const SLOW_SAMPLE: std::time::Duration = std::time::Duration::from_secs(4);
 /// Looks for GameMode, MangoHud and Winetricks (the checks a launch makes)
 /// and the installed Proton versions, Flatpak tools included, on a worker.
 pub(crate) fn read_tools(done: impl FnOnce(Tools, &mut App) + Send + 'static) {
+    // These are Linux-only tools; macOS only needs the Wine prefix.
+    if cfg!(target_os = "macos") {
+        let tools = Tools {
+            gamemode: false,
+            mangohud: false,
+            winetricks: false,
+            proton: Vec::new(),
+            home: None,
+        };
+        ui_thread::invoke(move |cx| done(tools, cx));
+        return;
+    }
     ui_thread::spawn(
         "compat-tools",
         || {
@@ -147,9 +159,10 @@ fn t(key: &str) -> SharedString {
     tr(key)
 }
 
-/// The tab shows on Linux only.
+/// The tab shows on Linux and macOS.
 pub fn available() -> bool {
-    cfg!(target_os = "linux") || std::env::var_os("HYDRA_DEV_SHOW_COMPATIBILITY").is_some()
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        || std::env::var_os("HYDRA_DEV_SHOW_COMPATIBILITY").is_some()
 }
 
 fn record() -> Map<String, Value> {
@@ -175,7 +188,9 @@ fn opened(shop: &str, object_id: &str) {
         s.linux_pending = None;
         s.older_prefix = None;
     });
-    load_tools();
+    if !cfg!(target_os = "macos") {
+        load_tools();
+    }
 }
 
 /// Reads the tools and the Proton versions again; [`tools`] is None until
@@ -741,6 +756,129 @@ pub(crate) fn radio_row(
         .into_any_element()
 }
 
+/// The game's Wine prefix field, its picker and (with a custom prefix) reset.
+fn prefix_row(
+    prefix: &str,
+    placeholder: SharedString,
+    prefix_text: &SelectableText,
+    has_custom_prefix: bool,
+    cx: &mut App,
+) -> AnyElement {
+    let (field, color) = if prefix.is_empty() {
+        (placeholder.into_any_element(), hex(0x757575))
+    } else {
+        prefix_text.set_text(prefix, cx);
+        (
+            prefix_text
+                .element("compat-prefix-path", Vec::new())
+                .w_full()
+                .whitespace_nowrap()
+                .overflow_x_scroll()
+                .into_any_element(),
+            hex(0xdadbe1),
+        )
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(40.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme::border())
+                .bg(hex(theme::DARK_BACKGROUND))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .when(prefix.is_empty(), |d| d.text_ellipsis())
+                .text_size(px(theme::BUTTON_SIZE))
+                .text_color(color)
+                .child(field),
+        )
+        .child(
+            button("compat-prefix-select", ButtonTheme::Outline)
+                .glyph("file-directory", 16.)
+                .label(t("game_details.select_executable"))
+                .on_click({
+                    let prefix = prefix.to_string();
+                    move |_, _, _| select_wine_prefix(prefix.clone())
+                }),
+        )
+        .when(has_custom_prefix, |d| {
+            d.child(
+                button("compat-prefix-clear", ButtonTheme::Outline)
+                    .label(t("game_details.clear"))
+                    .on_click(|_, _, cx| {
+                        // whether the game had a prefix
+                        let previous = record()
+                            .get("winePrefixPath")
+                            .and_then(Value::as_str)
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string);
+                        let had_prefix = previous.is_some();
+                        update(
+                            |g| {
+                                g.insert("winePrefixPath".into(), Value::Null);
+                            },
+                            cx,
+                        );
+                        if had_prefix {
+                            prefix_changed(previous, None);
+                        }
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+/// The macOS tab: just the game's Wine prefix.
+fn macos_panel(
+    shop: &str,
+    object_id: &str,
+    prefix_text: &SelectableText,
+    cx: &mut App,
+) -> AnyElement {
+    let game = record();
+    let has_custom_prefix = game
+        .get("winePrefixPath")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let prefix = displayed_prefix(shop, object_id, &game).unwrap_or_default();
+    let placeholder = if shop == "epic" {
+        t("game_details.epic_compatibility_automatic")
+    } else {
+        t("game_details.no_directory_selected")
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(20.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(header(
+                    t("game_details.wine_prefix"),
+                    Some(t("game_details.wine_prefix_description")),
+                ))
+                .child(prefix_row(
+                    &prefix,
+                    placeholder,
+                    prefix_text,
+                    has_custom_prefix,
+                    cx,
+                )),
+        )
+        .into_any_element()
+}
+
 /// The tab's panel in the options modal.
 pub(crate) fn panel(
     shop: &str,
@@ -751,6 +889,9 @@ pub(crate) fn panel(
 ) -> AnyElement {
     if with(|s| s.shop != shop || s.object_id != object_id) {
         opened(shop, object_id);
+    }
+    if cfg!(target_os = "macos") {
+        return macos_panel(shop, object_id, prefix_text, cx);
     }
     let game = record();
     let flag = |k: &str| game.get(k).and_then(Value::as_bool) == Some(true);
@@ -805,20 +946,6 @@ pub(crate) fn panel(
         }
     };
     let proton_path = text("protonPath").unwrap_or_default();
-    let field_text = if prefix.is_empty() {
-        (placeholder.into_any_element(), hex(0x757575))
-    } else {
-        prefix_text.set_text(&prefix, cx);
-        (
-            prefix_text
-                .element("compat-prefix-path", Vec::new())
-                .w_full()
-                .whitespace_nowrap()
-                .overflow_x_scroll()
-                .into_any_element(),
-            hex(0xdadbe1),
-        )
-    };
     let winetricks_button = button("compat-winetricks", ButtonTheme::Outline)
         .label(t("game_details.open_winetricks"))
         .disabled(!winetricks)
@@ -841,64 +968,13 @@ pub(crate) fn panel(
                     t("game_details.wine_prefix"),
                     Some(t("game_details.wine_prefix_description")),
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(40.))
-                                .px(px(8.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(theme::border())
-                                .bg(hex(theme::DARK_BACKGROUND))
-                                .flex()
-                                .items_center()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .when(prefix.is_empty(), |d| d.text_ellipsis())
-                                .text_size(px(theme::BUTTON_SIZE))
-                                .text_color(field_text.1)
-                                .child(field_text.0),
-                        )
-                        .child(
-                            button("compat-prefix-select", ButtonTheme::Outline)
-                                .glyph("file-directory", 16.)
-                                .label(t("game_details.select_executable"))
-                                .on_click({
-                                    let prefix = prefix.clone();
-                                    move |_, _, _| select_wine_prefix(prefix.clone())
-                                }),
-                        )
-                        .when(has_custom_prefix, |d| {
-                            d.child(
-                                button("compat-prefix-clear", ButtonTheme::Outline)
-                                    .label(t("game_details.clear"))
-                                    .on_click(|_, _, cx| {
-                                        // whether the game had a prefix
-                                        let previous = record()
-                                            .get("winePrefixPath")
-                                            .and_then(Value::as_str)
-                                            .filter(|p| !p.is_empty())
-                                            .map(str::to_string);
-                                        let had_prefix = previous.is_some();
-                                        update(
-                                            |g| {
-                                                g.insert("winePrefixPath".into(), Value::Null);
-                                            },
-                                            cx,
-                                        );
-                                        if had_prefix {
-                                            prefix_changed(previous, None);
-                                        }
-                                    }),
-                            )
-                        }),
-                )
+                .child(prefix_row(
+                    &prefix,
+                    placeholder,
+                    prefix_text,
+                    has_custom_prefix,
+                    cx,
+                ))
                 .children(older_prefix(shop, object_id, &game).map(|repair| {
                     let object_id = object_id.to_string();
                     div()

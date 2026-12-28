@@ -11,6 +11,9 @@ APP="target/Hydra.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/hydra "$APP/Contents/MacOS/"
+if [[ -f target/release/libhydra_torrent_bridge.dylib ]]; then
+  cp target/release/libhydra_torrent_bridge.dylib "$APP/Contents/MacOS/"
+fi
 if [[ -f packaging/macos/icon.icns ]]; then
   cp packaging/macos/icon.icns "$APP/Contents/Resources/icon.icns"
 fi

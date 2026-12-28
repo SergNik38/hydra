@@ -2,7 +2,8 @@
 //! `hydralauncher://run?shop=…&objectId=…` with this executable, with the
 //! game's icon converted to `.ico` under `<userData>/Assets`. Windows gets an
 //! `.url` internet shortcut with the link alone (a `.lnk` when the protocol
-//! isn't registered to this executable); Linux gets a `.desktop` launcher.
+//! isn't registered to this executable); Linux gets a `.desktop` launcher;
+//! macOS gets a tiny `.app` bundle that opens the deep link with `/usr/bin/open`.
 //!
 //! Also the shortcuts made when a download's executable is found: the
 //! desktop and (Windows) Start Menu shortcuts, unless "create shortcuts" is
@@ -23,6 +24,9 @@ use gpui::App;
 
 use crate::app;
 use crate::components::toast;
+
+#[cfg(target_os = "macos")]
+mod mac;
 
 /// "desktop" | "start_menu"
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,7 +169,8 @@ pub fn create(
 /// One shortcut in `output` that opens the deep link: an `.url` internet
 /// shortcut on Windows (a `.lnk` running `executable <deep link>` when the
 /// protocol isn't registered to this executable), a `.desktop` launcher
-/// running it on Linux.
+/// running it on Linux, a `.app` bundle opening it with `/usr/bin/open` on
+/// macOS.
 fn write_shortcut(
     output: &Path,
     name: &str,
@@ -209,7 +214,12 @@ fn write_shortcut(
         return Ok(file);
     }
 
-    // TODO(shortcuts): macOS.
+    #[cfg(target_os = "macos")]
+    {
+        return mac::write_shortcut(output, name, deep_link, icon);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     Err(())
 }
 
@@ -324,7 +334,11 @@ pub fn on_executable_bound(key: &str, game: &Map<String, Value>) {
         return;
     };
     let api = HANDLES.get().map(|h| h.1.clone());
-    if cfg!(windows) || cfg!(target_os = "linux") {
+    if cfg!(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    )) {
         let prefs: Option<Map<String, Value>> = db.get(keys::USER_PREFERENCES);
         let enabled = prefs
             .as_ref()

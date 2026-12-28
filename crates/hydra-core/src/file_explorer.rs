@@ -187,8 +187,9 @@ pub enum PlaceKind {
 }
 
 /// The drives: on Windows the drive roots (`C:\\`, ...), on Linux the mounted
-/// cards and drives, then `/`; elsewhere `/`. Windows answers from memory and
-/// Linux from `/proc`, so a drive that doesn't answer can't hold this up.
+/// cards and drives, on macOS the visible folders under `/Volumes`, then `/`;
+/// elsewhere `/`. Windows answers from memory, Linux from `/proc` and macOS
+/// from the folder listing, so a drive that doesn't answer can't hold this up.
 pub fn drives() -> Vec<String> {
     #[cfg(windows)]
     {
@@ -196,17 +197,56 @@ pub fn drives() -> Vec<String> {
         let letters = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         windows_drives(letters)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        let mounts = if cfg!(target_os = "linux") {
-            fs::read_to_string("/proc/self/mounts").unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
         let mut drives = removable_mounts(&mounts);
         drives.push("/".to_string());
         drives
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos_drives(Path::new("/Volumes"))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        vec!["/".to_string()]
+    }
+}
+
+/// The mounted volumes under `volumes` (macOS `/Volumes`): hidden entries,
+/// files and symlinks are skipped, sorted. A missing or unreadable folder
+/// lists nothing.
+#[cfg(any(target_os = "macos", test))]
+fn volume_drives(volumes: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(volumes) else {
+        return Vec::new();
+    };
+    let mut drives = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        drives.push(join(volumes, &name));
+    }
+    drives.sort();
+    drives
+}
+
+/// macOS drives: the volume folders, then `/`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_drives(volumes: &Path) -> Vec<String> {
+    let mut drives = volume_drives(volumes);
+    drives.push("/".to_string());
+    drives
 }
 
 /// The drive roots of `GetLogicalDrives`' bits: A is the lowest one.
@@ -565,6 +605,29 @@ systemd-1 /mnt/auto autofs rw 0 0
             removable_mounts(mounts),
             ["/run/media/deck/Games SD", "/run/media/deck/USB"]
         );
+    }
+
+    #[test]
+    fn macos_volumes_list_visible_folders_sorted_and_skip_links() {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let folder =
+            std::env::temp_dir().join(format!("hydra-volumes-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["Zeta", "Alpha", ".Hidden"] {
+            std::fs::create_dir(folder.join(name)).unwrap();
+        }
+        std::fs::write(folder.join("note.txt"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder.join("Alpha"), folder.join("Alias")).unwrap();
+
+        assert_eq!(
+            macos_drives(&folder),
+            [join(&folder, "Alpha"), join(&folder, "Zeta"), "/".into()]
+        );
+        assert_eq!(macos_drives(&folder.join("missing")), ["/".to_string()]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

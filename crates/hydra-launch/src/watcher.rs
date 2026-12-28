@@ -456,11 +456,17 @@ impl Watcher {
         let mut saved = true;
         let map = &search.processes;
         let linux = cfg!(target_os = "linux");
+        let macos = cfg!(target_os = "macos");
         let linux_processes = processes::linux_processes(&list);
         let by_pid: HashMap<u32, &LinuxProcess> =
             linux_processes.iter().map(|p| (p.pid, p)).collect();
-        let roots = if linux { wine::Roots::current() } else { None };
-        let prefs: Option<Value> = if linux {
+        let compatibility = linux || macos;
+        let roots = if compatibility {
+            wine::Roots::current()
+        } else {
+            None
+        };
+        let prefs: Option<Value> = if compatibility {
             self.db.get(keys::USER_PREFERENCES)
         } else {
             None
@@ -511,50 +517,68 @@ impl Watcher {
                     )
                 })
                 .map(|p| p.to_string_lossy().to_string());
-            let mut matched = candidates
-                .iter()
-                .find(|path| {
-                    let name = path.rsplit(separator).next().unwrap_or(path).to_lowercase();
-                    let known = map.get(&name);
-                    let exact = known.is_some_and(|paths| {
-                        if linux {
-                            paths
-                                .iter()
-                                .any(|candidate| candidate.as_str() == path.as_str())
-                        } else {
-                            paths
-                                .iter()
-                                .any(|candidate| crate::same_path(candidate, path))
-                        }
-                    });
-                    if exact {
-                        return true;
-                    }
-                    if linux
-                        && known.is_some_and(|paths| {
-                            let canonical =
-                                linux_match::PathCache::global().canonical_executable(path);
-                            paths
-                                .iter()
-                                .any(|candidate| candidate.as_str() == canonical)
-                        })
-                    {
-                        return true;
-                    }
-                    linux
-                        && (linux_match::has_native_or_appimage_match(path, &linux_processes)
-                            || linux_match::has_compatibility_match(
-                                path,
-                                expected_prefix.as_deref(),
-                                &linux_processes,
-                            ))
+            let mut matched = if macos {
+                processes::macos::match_native(&candidates, map).or_else(|| {
+                    processes::macos::match_wine(
+                        &candidates,
+                        expected_prefix.as_deref(),
+                        &linux_processes,
+                    )
                 })
-                .cloned();
+            } else {
+                candidates
+                    .iter()
+                    .find(|path| {
+                        let name = path.rsplit(separator).next().unwrap_or(path).to_lowercase();
+                        let known = map.get(&name);
+                        let exact = known.is_some_and(|paths| {
+                            if linux {
+                                paths
+                                    .iter()
+                                    .any(|candidate| candidate.as_str() == path.as_str())
+                            } else {
+                                paths
+                                    .iter()
+                                    .any(|candidate| crate::same_path(candidate, path))
+                            }
+                        });
+                        if exact {
+                            return true;
+                        }
+                        if linux
+                            && known.is_some_and(|paths| {
+                                let canonical =
+                                    linux_match::PathCache::global().canonical_executable(path);
+                                paths
+                                    .iter()
+                                    .any(|candidate| candidate.as_str() == canonical)
+                            })
+                        {
+                            return true;
+                        }
+                        linux
+                            && (linux_match::has_native_or_appimage_match(path, &linux_processes)
+                                || linux_match::has_compatibility_match(
+                                    path,
+                                    expected_prefix.as_deref(),
+                                    &linux_processes,
+                                ))
+                    })
+                    .cloned()
+            };
             if matched.is_none()
                 && linux
                 && linux_match::has_launched_pid_match(launched_pid(key), executable, &by_pid)
             {
                 matched = Some(executable.to_string());
+            }
+            if matched.is_none() && macos {
+                matched = processes::macos::match_launched_pid(
+                    launched_pid(key),
+                    &candidates,
+                    expected_prefix.as_deref(),
+                    &by_pid,
+                );
             }
             // Managed launches own their process proof: a filename match may be
             // another game or another invocation.

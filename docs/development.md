@@ -5,10 +5,9 @@ it. The public build guide is at
 [hydralauncher.gg/docs](https://hydralauncher.gg/docs/building-from-source).
 
 Hydra is a game launcher: a Rust backend and a
-[GPUI CE](https://crates.io/crates/gpui-ce) UI, one codebase for Windows and
-Linux (macOS builds everything but the torrent bridge so far). It replaces
-the Electron app, keeps the same account and data, and uses a fraction of
-the memory.
+[GPUI CE](https://crates.io/crates/gpui-ce) UI, one codebase for Windows,
+Linux and macOS. It replaces the Electron app, keeps the same account and
+data, and uses a fraction of the memory.
 
 The repository is one Cargo workspace: the crates, the assets and locales
 they embed, the sidecar binaries, the build tools and the docs. Beside it,
@@ -25,7 +24,9 @@ locale files.
     `dav1d`, and LLVM (for FFmpeg's bindings); `tools/env-windows.ps1` puts
     them on the path.
   - Linux: see "Building on Linux" below.
-  - macOS: `brew install ffmpeg pkg-config`.
+  - macOS: `brew install ffmpeg pkg-config`, plus Xcode Command Line Tools
+    and CMake 3.24+ (or let the bridge script fetch CMake through vcpkg) for
+    the native torrent bridge.
 - The API URLs and analytics settings at build time: copy [`.env.example`](../.env.example) to `.env`
   (gitignored) and fill it in, or set the variables in the environment.
   hydra-core, hydra-gpui and hydra-update read them when they compile, so
@@ -57,6 +58,30 @@ windows (`hydra-capture`'s `pipewire` feature). The libtorrent bridge is
 prebuilt; `hydra-torrent`'s build script copies it next to the binary, so
 ship it in the same folder as `hydra`. In WSL, build in a WSL folder, not
 under `/mnt/c`.
+
+### Building on macOS
+
+Build the torrent bridge from its sources; the script pins dependencies with
+`crates/hydra-torrent/bridge/vcpkg.json` and supports `--arch arm64`,
+`--arch x86_64` (or `all`) and `--out DIR`:
+
+```sh
+bash packaging/macos/build-bridge.sh --arch "$(uname -m)"
+cargo build -p hydra-gpui             # target/debug/hydra
+```
+
+The default output is `crates/hydra-torrent/bridge/build/macos-<arch>/stage/lib`,
+which `hydra-torrent`'s build script finds automatically. For a custom `--out`,
+set `HYDRA_TORRENT_LIB_DIR=<out>/lib` (it must be the folder containing
+`libhydra_torrent_bridge.dylib`). Git, curl, tar and unzip/zip are needed for
+vcpkg's first build; see the script's header for all environment options.
+
+To build against preinstalled dependencies instead of vcpkg, pass
+`--prefix-path DIR_OR_CMAKE_LIST`: it sets `CMAKE_PREFIX_PATH` to that path or
+CMake list and skips the vcpkg checkout and toolchain.
+
+For a debug app bundle with local FFmpeg and dav1d dependencies,
+`packaging/macos/package.sh --debug` produces `dist/Hydra.app`.
 
 ### Sidecars
 

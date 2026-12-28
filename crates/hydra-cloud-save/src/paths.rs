@@ -15,6 +15,11 @@ pub fn platform() -> &'static str {
     }
 }
 
+/// Linux and macOS run Windows games through Wine.
+pub fn is_windows_compatibility_host(platform: &str) -> bool {
+    matches!(platform, "linux" | "mac")
+}
+
 /// Strips the `\\?\` prefix that `GetFinalPathNameByHandleW` (and
 /// `std::fs::canonicalize`) return.
 fn strip_verbatim(path: PathBuf) -> PathBuf {

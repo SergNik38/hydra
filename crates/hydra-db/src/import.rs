@@ -89,3 +89,225 @@ pub fn open_or_import(
         },
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::{Value, json};
+
+    use super::{Origin, open_or_import};
+    use crate::keys;
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "hydra-db-import-test-{}-{unique}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn seed_db(dir: &Path, entries: &[(Vec<u8>, Vec<u8>)]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let options = rusty_leveldb::Options {
+            create_if_missing: true,
+            ..Default::default()
+        };
+        let mut db = rusty_leveldb::DB::open(dir, options).unwrap();
+        for (key, value) in entries {
+            db.put(key, value).unwrap();
+        }
+        db.flush().unwrap();
+    }
+
+    fn json_bytes(value: &Value) -> Vec<u8> {
+        serde_json::to_vec(value).unwrap()
+    }
+
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                    out.insert(relative, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn imports_electron_data_once_without_touching_the_source() {
+        let fixture = Fixture::new();
+        let electron = fixture.root.join("hydralauncher");
+        let native = fixture.root.join("hydralauncher-native");
+        let electron_db = electron.join("hydra-db");
+        let native_db = native.join("hydra-db");
+        let electron_local_storage = electron.join("Local Storage").join("leveldb");
+
+        let preferences = json!({
+            "language": "pt-BR",
+            "downloadsPath": "/fixture/downloads"
+        });
+        let game = json!({
+            "id": "1030300",
+            "shop": "steam",
+            "objectId": "1030300",
+            "title": "Fixture Game",
+            "winePrefixPath": "/fixture/wine-prefixes/1030300"
+        });
+        let download = json!({
+            "id": "1030300",
+            "shop": "steam",
+            "objectId": "1030300",
+            "status": "paused",
+            "progress": 0.5
+        });
+        let game_key = crate::sublevel_key(keys::GAMES, &keys::game("steam", "1030300"));
+        let download_key = crate::sublevel_key(keys::DOWNLOADS, &keys::game("steam", "1030300"));
+        seed_db(
+            &electron_db,
+            &[
+                (b"userPreferences".to_vec(), json_bytes(&preferences)),
+                (game_key.into_bytes(), json_bytes(&game)),
+                (download_key.into_bytes(), json_bytes(&download)),
+            ],
+        );
+
+        let lock_sentinel = b"electron-lock-sentinel".to_vec();
+        std::fs::write(electron_db.join("LOCK"), &lock_sentinel).unwrap();
+
+        let mut user_details = vec![0u8];
+        user_details.extend("Player One".encode_utf16().flat_map(u16::to_le_bytes));
+        seed_db(
+            &electron_local_storage,
+            &[
+                (b"_file://\0\x01sidebarWidth".to_vec(), b"\x01420".to_vec()),
+                (b"_file://\0\x01userDetails".to_vec(), user_details),
+            ],
+        );
+
+        let source_before = snapshot(&electron);
+
+        let (db, origin) = open_or_import(&native, Some(&electron), "hydra-db").unwrap();
+        assert_eq!(
+            origin,
+            Origin::Imported {
+                from: electron_db.clone(),
+                local_storage_entries: 2,
+            }
+        );
+        assert_eq!(
+            db.get::<Value>(keys::USER_PREFERENCES),
+            Some(preferences.clone())
+        );
+        assert_eq!(
+            db.get_in::<Value>(keys::GAMES, "steam:1030300"),
+            Some(game.clone())
+        );
+        assert_eq!(
+            db.get_in::<Value>(keys::DOWNLOADS, "steam:1030300"),
+            Some(download.clone())
+        );
+        assert_eq!(
+            db.get_in::<String>(keys::LOCAL_STORAGE, "sidebarWidth")
+                .as_deref(),
+            Some("420")
+        );
+        assert_eq!(
+            db.get_in::<String>(keys::LOCAL_STORAGE, "userDetails")
+                .as_deref(),
+            Some("Player One")
+        );
+        assert_eq!(
+            std::fs::read(electron_db.join("LOCK")).unwrap(),
+            lock_sentinel
+        );
+        assert_ne!(
+            std::fs::read(native_db.join("LOCK")).ok(),
+            Some(lock_sentinel.clone())
+        );
+        assert_eq!(snapshot(&electron), source_before);
+
+        let native_preferences = json!({
+            "language": "en-US",
+            "downloadsPath": "/native/downloads"
+        });
+        let native_game = json!({
+            "id": "1030300",
+            "shop": "steam",
+            "objectId": "1030300",
+            "title": "Fixture Game",
+            "winePrefixPath": "/native/wine-prefixes/1030300"
+        });
+        db.put(keys::USER_PREFERENCES, &native_preferences).unwrap();
+        db.put_in(keys::GAMES, "steam:1030300", &native_game)
+            .unwrap();
+        db.put_in(
+            keys::GAMES,
+            "gog:123",
+            &json!({
+                "id": "123",
+                "shop": "gog",
+                "objectId": "123",
+                "title": "Native Only"
+            }),
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(snapshot(&electron), source_before);
+
+        let (reopened, origin) = open_or_import(&native, Some(&electron), "hydra-db").unwrap();
+        assert_eq!(origin, Origin::Existing);
+        assert_eq!(
+            reopened.get::<Value>(keys::USER_PREFERENCES),
+            Some(native_preferences)
+        );
+        assert_eq!(
+            reopened.get_in::<Value>(keys::GAMES, "steam:1030300"),
+            Some(native_game)
+        );
+        assert_eq!(
+            reopened.get_in::<Value>(keys::DOWNLOADS, "steam:1030300"),
+            Some(download)
+        );
+        assert_eq!(
+            reopened.get_in::<Value>(keys::GAMES, "gog:123").unwrap()["title"].as_str(),
+            Some("Native Only")
+        );
+        assert_eq!(
+            reopened
+                .get_in::<String>(keys::LOCAL_STORAGE, "sidebarWidth")
+                .as_deref(),
+            Some("420")
+        );
+        drop(reopened);
+        assert_eq!(snapshot(&electron), source_before);
+    }
+}

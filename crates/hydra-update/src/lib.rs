@@ -4,6 +4,7 @@
 //!   signed manifests of the newest stable release and prerelease, with the
 //!   rollout decided here ([`releases`]). `HYDRA_UPDATE_RELEASES_FEED`
 //!   (at build time or run time) overrides its URL; `off` turns it off.
+//!   On macOS the implicit feed is not used (upstream auto-update is opt-in).
 //! - **Rollback** ([`health`]): the old files stay until the new build ran a
 //!   minute or quit cleanly; one that keeps dying is undone.
 //! - **Feed** (fallback, when the release feed fails): a folder (any static
@@ -55,6 +56,22 @@ fn configured(name: &str, built: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+fn select_releases_feed(
+    configured: Option<String>,
+    release_api_url: &str,
+    macos: bool,
+) -> Option<String> {
+    match configured {
+        Some(url) if url == "off" => None,
+        Some(url) => Some(url),
+        None if macos => None,
+        None => {
+            let api = release_api_url.trim().trim_end_matches('/');
+            (!api.is_empty()).then(|| format!("{api}/neo/releases"))
+        }
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Config, String> {
         let feed_url = configured(
@@ -69,18 +86,14 @@ impl Config {
             "HYDRA_UPDATE_RELEASES_URL",
             env!("HYDRA_BUILD_HYDRA_UPDATE_RELEASES_URL"),
         );
-        let releases_feed = match configured(
-            "HYDRA_UPDATE_RELEASES_FEED",
-            env!("HYDRA_BUILD_HYDRA_UPDATE_RELEASES_FEED"),
-        ) {
-            Some(url) if url == "off" => None,
-            Some(url) => Some(url),
-            None => {
-                let api = hydra_core::config::release_api_url();
-                let api = api.trim().trim_end_matches('/');
-                (!api.is_empty()).then(|| format!("{api}/neo/releases"))
-            }
-        };
+        let releases_feed = select_releases_feed(
+            configured(
+                "HYDRA_UPDATE_RELEASES_FEED",
+                env!("HYDRA_BUILD_HYDRA_UPDATE_RELEASES_FEED"),
+            ),
+            &hydra_core::config::release_api_url(),
+            cfg!(target_os = "macos"),
+        );
         Ok(Config {
             releases_feed,
             feed_url,
@@ -282,4 +295,38 @@ pub fn check(
         file_name,
         info,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_releases_feed;
+
+    #[test]
+    fn macos_skips_the_implicit_release_feed() {
+        let api = "https://api.hydra.example/";
+        assert_eq!(select_releases_feed(None, api, true), None);
+        assert_eq!(select_releases_feed(None, "", true), None);
+    }
+
+    #[test]
+    fn other_platforms_keep_the_implicit_release_feed() {
+        assert_eq!(
+            select_releases_feed(None, " https://api.hydra.example/ ", false),
+            Some("https://api.hydra.example/neo/releases".into())
+        );
+        assert_eq!(select_releases_feed(None, "   ", false), None);
+    }
+
+    #[test]
+    fn explicit_feeds_and_off_are_honored_on_every_platform() {
+        let api = "https://api.hydra.example";
+        let feed = "https://updates.example/feed.json";
+        for macos in [false, true] {
+            assert_eq!(
+                select_releases_feed(Some(feed.into()), api, macos),
+                Some(feed.into())
+            );
+            assert_eq!(select_releases_feed(Some("off".into()), api, macos), None);
+        }
+    }
 }

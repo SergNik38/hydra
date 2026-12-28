@@ -13,6 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::context::PathContext;
 use crate::error::{Error, Result};
 use crate::model::CustomPath;
+use crate::paths::is_windows_compatibility_host;
 
 pub const PREFIX: &str = "<custom>";
 pub const ABSOLUTE_MARKER: &str = "<absolute>";
@@ -184,6 +185,9 @@ pub fn context_from_path_context(context: &PathContext) -> CustomPathContext {
                 .filter(|v| !v.is_empty())
                 .or_else(|| Some(posix_join(&context.home_dir, "Library/Application Support"))),
             xdg_config_dir: Some(posix_join(&context.home_dir, "Library/Preferences")),
+            windows_compatibility,
+            wine_prefix_path,
+            wine_user_profile_path,
             ..base
         },
         _ => CustomPathContext {
@@ -479,7 +483,7 @@ fn portable_windows_path_from_wine_absolute(
     absolute: &str,
     context: &CustomPathContext,
 ) -> Option<String> {
-    if context.platform != "linux" || !context.windows_compatibility {
+    if !is_windows_compatibility_host(&context.platform) || !context.windows_compatibility {
         return None;
     }
     let profile = normalize_absolute_path(context.wine_user_profile_path.as_deref()?, "linux");
@@ -534,7 +538,7 @@ fn resolve_windows_portable_path_in_wine(
     portable: &str,
     context: &CustomPathContext,
 ) -> Result<String> {
-    if context.platform != "linux" || !context.windows_compatibility {
+    if !is_windows_compatibility_host(&context.platform) || !context.windows_compatibility {
         return Err(err("cloud_save_custom_path_foreign_platform"));
     }
     if context.wine_prefix_path.is_none() {
@@ -705,7 +709,10 @@ pub fn decode(raw_path: &str, context: &CustomPathContext) -> Result<CustomPath>
             parsed.normalized_path.clone().unwrap_or_default()
         }
     } else {
-        if *platform != "windows" || context.platform != "linux" || !context.windows_compatibility {
+        if *platform != "windows"
+            || !is_windows_compatibility_host(&context.platform)
+            || !context.windows_compatibility
+        {
             return Err(err("cloud_save_custom_path_foreign_platform"));
         }
         if !parsed.portable {
@@ -738,13 +745,13 @@ pub fn encode(absolute_path: &str, context: &CustomPathContext) -> Result<Custom
     assert_absolute_path(&normalized, platform)?;
     assert_not_protected(&normalized, platform, Some(context))?;
     let portable_wine = portable_windows_path_from_wine_absolute(&normalized, context);
-    let inside_prefix = platform == "linux"
+    let inside_prefix = is_windows_compatibility_host(platform)
         && context.windows_compatibility
         && context
             .wine_prefix_path
             .as_deref()
             .is_some_and(|p| is_same_or_child(&normalized, p, "linux"));
-    let windows_host = (platform == "linux"
+    let windows_host = (is_windows_compatibility_host(platform)
         && context.windows_compatibility
         && (context
             .install_dir
@@ -855,17 +862,18 @@ fn assert_no_symlink_ancestor(custom: &CustomPath, context: &CustomPathContext) 
         .ok_or_else(|| err("cloud_save_custom_path_unreadable"))?;
     let canonical = normalize_absolute_path(&canonical, platform);
     if path_key(&canonical, platform) != path_key(&existing, platform) {
-        let allowed: Vec<String> =
-            if platform == "linux" && custom.platform == "windows" && context.windows_compatibility
-            {
-                [Some(&context.home_dir), context.wine_prefix_path.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .map(|r| crate::paths::realpath(r).unwrap_or_else(|| r.clone()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let allowed: Vec<String> = if is_windows_compatibility_host(platform)
+            && custom.platform == "windows"
+            && context.windows_compatibility
+        {
+            [Some(&context.home_dir), context.wine_prefix_path.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|r| crate::paths::realpath(r).unwrap_or_else(|| r.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !allowed
             .iter()
             .any(|root| is_same_or_child(&canonical, root, "linux"))
@@ -974,5 +982,89 @@ pub fn infer_kind(
         "file".into()
     } else {
         "dir".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steam::StoreUserContext;
+
+    const PREFIX: &str = "/Users/rodrigo/Library/Application Support/hydra/wine-prefixes/Game";
+
+    fn mac_context() -> CustomPathContext {
+        CustomPathContext {
+            platform: "mac".into(),
+            home_dir: "/Users/rodrigo".into(),
+            xdg_data_dir: Some("/Users/rodrigo/Library/Application Support".into()),
+            xdg_config_dir: Some("/Users/rodrigo/Library/Preferences".into()),
+            ..Default::default()
+        }
+    }
+
+    fn mac_wine_context() -> CustomPathContext {
+        CustomPathContext {
+            windows_compatibility: true,
+            wine_prefix_path: Some(PREFIX.into()),
+            wine_user_profile_path: Some(format!("{PREFIX}/drive_c/users/steamuser")),
+            ..mac_context()
+        }
+    }
+
+    #[test]
+    fn mac_wine_custom_paths_bind_to_the_prefix_profile() {
+        let context = mac_wine_context();
+        let selected = format!("{PREFIX}/drive_c/users/steamuser/AppData/Roaming/Game");
+
+        let encoded = encode(&selected, &context).unwrap();
+        assert_eq!(encoded.raw_path, "<custom><windows><winAppData>/Game");
+        assert_eq!(encoded.path, selected);
+        assert_eq!(encoded.platform, "windows");
+
+        let decoded = decode("<custom><windows><winDocuments>/Game", &context).unwrap();
+        assert_eq!(
+            decoded.path,
+            format!("{PREFIX}/drive_c/users/steamuser/Documents/Game")
+        );
+    }
+
+    #[test]
+    fn mac_native_custom_paths_stay_mac_only() {
+        let context = mac_context();
+
+        let encoded = encode("/Users/rodrigo/Library/Application Support/Game", &context).unwrap();
+        assert_eq!(encoded.raw_path, "<custom><mac><xdgData>/Game");
+        assert_eq!(encoded.platform, "mac");
+
+        let foreign = decode("<custom><windows><winDocuments>/Game", &context).unwrap_err();
+        assert!(foreign.is("cloud_save_custom_path_foreign_platform"));
+    }
+
+    #[test]
+    fn mac_custom_path_context_keeps_wine_fields_only_for_exe_games() {
+        let path_context = PathContext {
+            shop: "steam".into(),
+            object_id: "game".into(),
+            platform: "mac".into(),
+            home_dir: "/Users/rodrigo".into(),
+            documents_dir: None,
+            app_data_dir: None,
+            executable_path: Some("/Users/rodrigo/Games/Game/game.exe".into()),
+            wine_prefix_path: Some(PREFIX.into()),
+            steam_path: None,
+            store_user_context: StoreUserContext::default(),
+        };
+        let wine = context_from_path_context(&path_context);
+        assert!(wine.windows_compatibility);
+        assert_eq!(wine.wine_prefix_path.as_deref(), Some(PREFIX));
+
+        let native_path_context = PathContext {
+            executable_path: Some("/Applications/Game.app/Contents/MacOS/Game".into()),
+            ..path_context
+        };
+        let native = context_from_path_context(&native_path_context);
+        assert!(!native.windows_compatibility);
+        assert_eq!(native.wine_prefix_path, None);
+        assert_eq!(native.wine_user_profile_path, None);
     }
 }

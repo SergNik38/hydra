@@ -359,10 +359,14 @@ fn delete_all(cx: &mut App) {
     );
 }
 
-/// The Behavior section's last item: the Start menu shortcut on Windows
-/// and Linux, else Delete archives.
+/// The Behavior section's last item: the Start menu shortcut on Windows,
+/// Linux and macOS, else Delete archives.
 fn last_behavior_id() -> &'static str {
-    if cfg!(any(target_os = "windows", target_os = "linux")) {
+    if cfg!(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    )) {
         CREATE_START_MENU_SHORTCUT
     } else {
         DELETE_ARCHIVES
@@ -412,7 +416,11 @@ fn behavior_section() -> AnyElement {
             true,
         ),
     ];
-    if cfg!(any(target_os = "windows", target_os = "linux")) {
+    if cfg!(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    )) {
         items.push(check(
             CREATE_START_MENU_SHORTCUT,
             "Create shortcuts on download",

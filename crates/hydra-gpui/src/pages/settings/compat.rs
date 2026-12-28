@@ -59,7 +59,7 @@ pub fn can_install_common_redist() -> bool {
 
 /// The default Wine prefix: the preference, else <userData>/wine-prefixes
 fn wine_prefix(p: &Map<String, Value>) -> String {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return String::new();
     }
     p.get("defaultWinePrefixPath")
@@ -70,6 +70,74 @@ fn wine_prefix(p: &Map<String, Value>) -> String {
                 .map(|d| d.join("wine-prefixes").to_string_lossy().into_owned())
         })
         .unwrap_or_default()
+}
+
+/// The default Wine prefix (read-only, Change / Clear).
+fn default_wine_prefix_section(
+    prefix: String,
+    custom: bool,
+    cx: &mut Context<SettingsPage>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .h(px(19.))
+                .flex()
+                .items_center()
+                .text_color(hex(theme::BODY))
+                .child(tr("settings.default_wine_prefix")),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(40.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(hex(theme::DARK_BACKGROUND))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(theme::BUTTON_SIZE))
+                        .text_color(if prefix.is_empty() {
+                            hex(0x757575)
+                        } else {
+                            hex(0xdadbe1)
+                        })
+                        .child(if prefix.is_empty() {
+                            tr("settings.no_directory_selected")
+                        } else {
+                            prefix.into()
+                        }),
+                )
+                .child(
+                    button("settings-prefix-change", ButtonTheme::Outline)
+                        .label(tr("settings.change"))
+                        .on_click(cx.listener(|page, _, _, cx| page.change_wine_prefix(cx))),
+                )
+                .when(custom, |d| {
+                    d.child(
+                        button("settings-prefix-clear", ButtonTheme::Outline)
+                            .label(tr("settings.clear"))
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.set_pref("defaultWinePrefixPath", Value::Null, cx)
+                            })),
+                    )
+                }),
+        )
+        .into_any_element()
 }
 
 impl SettingsPage {
@@ -262,135 +330,69 @@ impl SettingsPage {
         }
         let p = prefs::get();
         let mut out = div().flex().flex_col().gap(px(16.));
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             let prefix = wine_prefix(&p);
             let custom = p.get("defaultWinePrefixPath").is_some_and(|v| !v.is_null());
-            let proton_path = p
-                .get("defaultProtonPath")
-                .and_then(Value::as_str)
-                .filter(|path| self.compat.proton.iter().any(|v| v.path == *path))
-                .unwrap_or_default()
-                .to_string();
-            let (gamemode_on, mangohud_on) = (
-                prefs::flag(&p, "autoRunGamemode"),
-                prefs::flag(&p, "autoRunMangohud"),
-            );
-            let weak = cx.entity().downgrade();
-            let toggle = move |key: &'static str| {
-                let weak = weak.clone();
-                move |cx: &mut gpui::App| {
-                    let _ = weak.update(cx, |page, cx| {
-                        let current = prefs::flag(&prefs::get(), key);
-                        page.set_pref(key, json!(!current), cx);
-                    });
+            // __stack: gap 16, padding-top 4
+            let mut stack = div()
+                .pt(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(default_wine_prefix_section(prefix, custom, cx));
+            if cfg!(target_os = "linux") {
+                let proton_path = p
+                    .get("defaultProtonPath")
+                    .and_then(Value::as_str)
+                    .filter(|path| self.compat.proton.iter().any(|v| v.path == *path))
+                    .unwrap_or_default()
+                    .to_string();
+                let (gamemode_on, mangohud_on) = (
+                    prefs::flag(&p, "autoRunGamemode"),
+                    prefs::flag(&p, "autoRunMangohud"),
+                );
+                let weak = cx.entity().downgrade();
+                let toggle = move |key: &'static str| {
+                    let weak = weak.clone();
+                    move |cx: &mut gpui::App| {
+                        let _ = weak.update(cx, |page, cx| {
+                            let current = prefs::flag(&prefs::get(), key);
+                            page.set_pref(key, json!(!current), cx);
+                        });
+                    }
+                };
+                let weak = cx.entity().downgrade();
+                let pick = move |path: String| {
+                    let weak = weak.clone();
+                    move |cx: &mut gpui::App| {
+                        let value = if path.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(path)
+                        };
+                        let _ = weak.update(cx, |page, cx| {
+                            page.set_pref("defaultProtonPath", value.clone(), cx)
+                        });
+                    }
+                };
+                let mut radios = vec![radio_row(
+                    0,
+                    // t("proton_version_auto", { ns: ["settings", "game_details"] })
+                    tr("game_details.proton_version_auto"),
+                    tr("game_details.proton_source_umu_default"),
+                    proton_path.is_empty(),
+                    pick(String::new()),
+                )];
+                for (i, version) in self.compat.proton.iter().enumerate() {
+                    radios.push(radio_row(
+                        i + 1,
+                        version.name.clone(),
+                        version.source.clone(),
+                        proton_path == version.path,
+                        pick(version.path.clone()),
+                    ));
                 }
-            };
-            let weak = cx.entity().downgrade();
-            let pick = move |path: String| {
-                let weak = weak.clone();
-                move |cx: &mut gpui::App| {
-                    let value = if path.is_empty() {
-                        Value::Null
-                    } else {
-                        json!(path)
-                    };
-                    let _ = weak.update(cx, |page, cx| {
-                        page.set_pref("defaultProtonPath", value.clone(), cx)
-                    });
-                }
-            };
-            let mut radios = vec![radio_row(
-                0,
-                // t("proton_version_auto", { ns: ["settings", "game_details"] })
-                tr("game_details.proton_version_auto"),
-                tr("game_details.proton_source_umu_default"),
-                proton_path.is_empty(),
-                pick(String::new()),
-            )];
-            for (i, version) in self.compat.proton.iter().enumerate() {
-                radios.push(radio_row(
-                    i + 1,
-                    version.name.clone(),
-                    version.source.clone(),
-                    proton_path == version.path,
-                    pick(version.path.clone()),
-                ));
-            }
-            out = out.child(
-                // __stack: gap 16, padding-top 4
-                div()
-                    .pt(px(16.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    // the default Wine prefix (read-only, Change / Clear)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .h(px(19.))
-                                    .flex()
-                                    .items_center()
-                                    .text_color(hex(theme::BODY))
-                                    .child(tr("settings.default_wine_prefix")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(40.))
-                                            .px(px(8.))
-                                            .rounded(px(8.))
-                                            .border_1()
-                                            .border_color(theme::border())
-                                            .bg(hex(theme::DARK_BACKGROUND))
-                                            .flex()
-                                            .items_center()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(theme::BUTTON_SIZE))
-                                            .text_color(if prefix.is_empty() {
-                                                hex(0x757575)
-                                            } else {
-                                                hex(0xdadbe1)
-                                            })
-                                            .child(if prefix.is_empty() {
-                                                tr("settings.no_directory_selected")
-                                            } else {
-                                                prefix.into()
-                                            }),
-                                    )
-                                    .child(
-                                        button("settings-prefix-change", ButtonTheme::Outline)
-                                            .label(tr("settings.change"))
-                                            .on_click(cx.listener(|page, _, _, cx| {
-                                                page.change_wine_prefix(cx)
-                                            })),
-                                    )
-                                    .when(custom, |d| {
-                                        d.child(
-                                            button("settings-prefix-clear", ButtonTheme::Outline)
-                                                .label(tr("settings.clear"))
-                                                .on_click(cx.listener(|page, _, _, cx| {
-                                                    page.set_pref(
-                                                        "defaultWinePrefixPath",
-                                                        Value::Null,
-                                                        cx,
-                                                    )
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
+                stack = stack
                     // __proton-section: description (12px muted), the picker
                     .child(
                         div()
@@ -442,8 +444,9 @@ impl SettingsPage {
                                 SharedString::default(),
                                 toggle("protonLogEnabled"),
                             )),
-                    ),
-            );
+                    );
+            }
+            out = out.child(stack);
         }
         // settings-context-panel__group: h3, the description, the button
         if cfg!(windows) {

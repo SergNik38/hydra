@@ -1538,15 +1538,18 @@ impl SettingsPage {
                         true,
                         cx,
                     ))
-                    .when(cfg!(any(windows, target_os = "linux")), |d| {
-                        d.child(self.check(
-                            "createStartMenuShortcut",
-                            tr("settings.create_shortcuts_on_download"),
-                            pref_bool(&p, "createStartMenuShortcut"),
-                            true,
-                            cx,
-                        ))
-                    }),
+                    .when(
+                        cfg!(any(windows, target_os = "linux", target_os = "macos")),
+                        |d| {
+                            d.child(self.check(
+                                "createStartMenuShortcut",
+                                tr("settings.create_shortcuts_on_download"),
+                                pref_bool(&p, "createStartMenuShortcut"),
+                                true,
+                                cx,
+                            ))
+                        },
+                    ),
             )
             .child(
                 group(tr("settings.global_trackers")).child(

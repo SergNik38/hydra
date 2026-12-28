@@ -177,34 +177,40 @@ fn resolve_standard_path(raw_path: &str, context: &PathResolutionContext) -> Res
         } else {
             // Compatibility callers without a known launcher prefix may still
             // derive Proton's active prefix from the executable's Steam root.
-            if let Some(root) = &context.derived_steam_root {
-                collect_steam_root_paths(
+            // On macOS Windows profile saves only live in the game's own Wine
+            // prefix: do not guess host paths for them when it is unavailable.
+            let profile_without_prefix =
+                context.platform == "mac" && uses_windows_profile(&raw_path);
+            if !profile_without_prefix {
+                if let Some(root) = &context.derived_steam_root {
+                    collect_steam_root_paths(
+                        &mut paths,
+                        &mut seen,
+                        &raw_path,
+                        context,
+                        root,
+                        store_user_dynamic,
+                    );
+                }
+                if let Some(root) = &context.configured_steam_root {
+                    collect_steam_root_paths(
+                        &mut paths,
+                        &mut seen,
+                        &raw_path,
+                        context,
+                        root,
+                        store_user_dynamic,
+                    );
+                }
+                collect_native_paths(
                     &mut paths,
                     &mut seen,
                     &raw_path,
                     context,
-                    root,
+                    None,
                     store_user_dynamic,
                 );
             }
-            if let Some(root) = &context.configured_steam_root {
-                collect_steam_root_paths(
-                    &mut paths,
-                    &mut seen,
-                    &raw_path,
-                    context,
-                    root,
-                    store_user_dynamic,
-                );
-            }
-            collect_native_paths(
-                &mut paths,
-                &mut seen,
-                &raw_path,
-                context,
-                None,
-                store_user_dynamic,
-            );
         }
     } else {
         collect_native_paths(
@@ -275,15 +281,13 @@ fn resolve_custom_path(raw_path: &str, context: &PathResolutionContext) -> Resol
         None => return unresolved_custom_path("cloud_save_custom_path_invalid"),
     };
     if decoded.platform == "windows" {
-        if context.platform != "windows"
-            && !(context.platform == "linux" && context.windows_compatibility)
-        {
+        if context.platform != "windows" && !context.windows_compatibility {
             return unresolved_custom_path("cloud_save_custom_path_foreign_platform");
         }
-        if context.platform == "linux" && !decoded.path.starts_with('<') {
+        if context.platform != "windows" && !decoded.path.starts_with('<') {
             return unresolved_custom_path("cloud_save_custom_path_non_portable");
         }
-        if context.platform == "linux" && decoded.path.starts_with("<root>") {
+        if context.platform != "windows" && decoded.path.starts_with("<root>") {
             let mut paths = Vec::new();
             let mut seen = HashSet::new();
             if let Some(root) = &context.derived_steam_root {
@@ -351,5 +355,168 @@ pub fn resolve_path(raw_path: &str, context: &PathResolutionContext) -> Resolved
         resolve_custom_path(raw_path, context)
     } else {
         resolve_standard_path(raw_path, context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud_save::path_resolution::context::build_context;
+    use crate::cloud_save::path_resolution::types::ResolveSaveRulesInput;
+
+    const MAC_PREFIX: &str = "/Users/player/Library/Application Support/hydra/wine-prefixes/123";
+
+    fn context(
+        platform: &str,
+        home_dir: &str,
+        executable_path: &str,
+        wine_prefix_path: Option<&str>,
+    ) -> PathResolutionContext {
+        build_context(&ResolveSaveRulesInput {
+            shop: "steam".into(),
+            object_id: "123".into(),
+            platform: platform.into(),
+            home_dir: home_dir.into(),
+            documents_dir: None,
+            app_data_dir: None,
+            executable_path: Some(executable_path.into()),
+            wine_prefix_path: wine_prefix_path.map(str::to_string),
+            steam_path: None,
+            rules: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn mac_windows_game_resolves_profile_saves_inside_its_wine_prefix() {
+        let context = context(
+            "mac",
+            "/Users/player",
+            "/Users/player/Games/Game/game.exe",
+            Some(MAC_PREFIX),
+        );
+        assert!(context.windows_compatibility);
+
+        let documents = resolve_path("<winDocuments>/Game", &context);
+        assert_eq!(
+            documents.paths[0].path,
+            format!("{MAC_PREFIX}/drive_c/users/steamuser/Documents/Game")
+        );
+        assert!(documents.unresolved_tokens.is_empty());
+
+        let home = resolve_path("<home>/Saved Games/Game", &context);
+        assert_eq!(
+            home.paths[0].path,
+            format!("{MAC_PREFIX}/drive_c/users/steamuser/Saved Games/Game")
+        );
+        assert!(home
+            .paths
+            .iter()
+            .all(|path| !path.path.starts_with("/Users/player/Saved Games")));
+    }
+
+    #[test]
+    fn mac_native_game_keeps_native_paths_and_ignores_wine_prefix() {
+        let context = context(
+            "mac",
+            "/Users/player",
+            "/Applications/Game.app/Contents/MacOS/Game",
+            Some(MAC_PREFIX),
+        );
+        assert!(!context.windows_compatibility);
+
+        let home = resolve_path("<home>/Library/Application Support/Game", &context);
+        assert_eq!(
+            home.paths[0].path,
+            "/Users/player/Library/Application Support/Game"
+        );
+        assert!(home
+            .paths
+            .iter()
+            .all(|path| !path.path.starts_with(MAC_PREFIX)));
+
+        let xdg = resolve_path("<xdgData>/Game", &context);
+        assert_eq!(xdg.paths[0].path, "/Users/player/Library/Game");
+    }
+
+    #[test]
+    fn mac_windows_game_without_prefix_does_not_guess_host_profile_paths() {
+        let context = context(
+            "mac",
+            "/Users/player",
+            "/Users/player/Library/Application Support/Steam/steamapps/common/Game/game.exe",
+            None,
+        );
+        assert!(context.windows_compatibility);
+
+        let documents = resolve_path("<winDocuments>/Game", &context);
+        assert!(documents.paths.is_empty());
+        assert!(documents
+            .unresolved_tokens
+            .iter()
+            .any(|token| token == "<winDocuments>"));
+
+        let home = resolve_path("<home>/Saved Games/Game", &context);
+        assert!(home.paths.is_empty());
+    }
+
+    #[test]
+    fn mac_custom_windows_paths_use_wine_only_for_exe_games() {
+        let wine = context(
+            "mac",
+            "/Users/player",
+            "/Users/player/Games/Game/game.exe",
+            Some(MAC_PREFIX),
+        );
+        let wine_custom = resolve_path("<custom><windows><winAppData>/Game", &wine);
+        assert_eq!(
+            wine_custom.paths[0].path,
+            format!("{MAC_PREFIX}/drive_c/users/steamuser/AppData/Roaming/Game")
+        );
+        assert!(wine_custom.unresolved_tokens.is_empty());
+
+        let native = context(
+            "mac",
+            "/Users/player",
+            "/Applications/Game.app/Contents/MacOS/Game",
+            Some(MAC_PREFIX),
+        );
+        let foreign = resolve_path("<custom><windows><winAppData>/Game", &native);
+        assert!(foreign.paths.is_empty());
+        assert_eq!(
+            foreign.unresolved_tokens,
+            vec!["cloud_save_custom_path_foreign_platform"]
+        );
+
+        let native_custom = resolve_path("<custom><mac><xdgData>/Game", &native);
+        assert_eq!(native_custom.paths[0].path, "/Users/player/Library/Game");
+        assert!(native_custom.unresolved_tokens.is_empty());
+    }
+
+    #[test]
+    fn mac_custom_windows_path_does_not_fall_back_to_host_home_without_prefix() {
+        let context = context(
+            "mac",
+            "/Users/player",
+            "/Users/player/Games/Game/game.exe",
+            None,
+        );
+        let result = resolve_path("<custom><windows><home>/Saves/Game", &context);
+        assert!(result.paths.is_empty());
+    }
+
+    #[test]
+    fn linux_wine_compatibility_still_derives_proton_without_prefix() {
+        let context = context(
+            "linux",
+            "/home/player",
+            "/mnt/games/SteamLibrary/steamapps/common/Game/game.exe",
+            None,
+        );
+        let result = resolve_path("<winDocuments>/Game", &context);
+        assert_eq!(
+            result.paths[0].path,
+            "/mnt/games/SteamLibrary/steamapps/compatdata/123/pfx/drive_c/users/steamuser/Documents/Game"
+        );
     }
 }

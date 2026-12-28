@@ -115,7 +115,7 @@ fn apply(patch: Map<String, Value>, removed: &[&str], cx: &mut App) -> Map<Strin
         }
     }
     // games keep their Wine prefix, pinned before the default changes
-    if cfg!(target_os = "linux")
+    if cfg!(any(target_os = "linux", target_os = "macos"))
         && patch.contains_key("defaultWinePrefixPath")
         && patch.get("defaultWinePrefixPath") != current.get("defaultWinePrefixPath")
     {

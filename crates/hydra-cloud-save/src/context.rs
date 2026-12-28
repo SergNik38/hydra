@@ -31,9 +31,9 @@ impl PathContext {
         GameId::new(&self.shop, &self.object_id)
     }
 
-    /// Linux running a Windows executable through Wine/Proton.
+    /// Linux or macOS running a Windows executable through Wine/Proton.
     pub fn uses_windows_compatibility(&self) -> bool {
-        self.platform == "linux"
+        paths::is_windows_compatibility_host(&self.platform)
             && self
                 .executable_path
                 .as_deref()
@@ -123,7 +123,7 @@ pub fn game_context(
             .or_else(|| game_str(game.as_ref(), "executablePath").map(str::to_string))
     };
     let uses_windows_compatibility = emulator_kind.is_none()
-        && platform == "linux"
+        && paths::is_windows_compatibility_host(platform)
         && executable_path
             .as_deref()
             .is_some_and(|p| p.to_lowercase().ends_with(".exe"));
@@ -213,4 +213,49 @@ pub fn assert_environment_current(
         return Err("cloud_save_environment_changed_during_sync".into());
     }
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steam::StoreUserContext;
+
+    fn path_context(
+        platform: &str,
+        executable_path: Option<&str>,
+        wine_prefix_path: Option<&str>,
+    ) -> PathContext {
+        PathContext {
+            shop: "steam".into(),
+            object_id: "1".into(),
+            platform: platform.into(),
+            home_dir: "/Users/player".into(),
+            documents_dir: None,
+            app_data_dir: None,
+            executable_path: executable_path.map(str::to_string),
+            wine_prefix_path: wine_prefix_path.map(str::to_string),
+            steam_path: None,
+            store_user_context: StoreUserContext::default(),
+        }
+    }
+
+    #[test]
+    fn mac_windows_executable_runs_through_wine_compatibility() {
+        let context = path_context(
+            "mac",
+            Some("/Users/player/Games/Game/game.exe"),
+            Some("/Users/player/Library/Application Support/hydra/wine-prefixes/1"),
+        );
+        assert!(context.uses_windows_compatibility());
+    }
+
+    #[test]
+    fn mac_native_app_is_not_wine_compatible() {
+        let context = path_context(
+            "mac",
+            Some("/Applications/Game.app/Contents/MacOS/Game"),
+            Some("/Users/player/Library/Application Support/hydra/wine-prefixes/1"),
+        );
+        assert!(!context.uses_windows_compatibility());
+    }
 }

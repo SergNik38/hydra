@@ -14,7 +14,8 @@ set_target_properties(hydra_torrent_bridge PROPERTIES
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES
   BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 if(APPLE)
-  set_target_properties(hydra_torrent_bridge PROPERTIES INSTALL_RPATH "@loader_path")
+  set_target_properties(hydra_torrent_bridge PROPERTIES
+    INSTALL_NAME_DIR "@rpath" INSTALL_RPATH "@loader_path")
 elseif(UNIX)
   target_link_options(hydra_torrent_bridge PRIVATE "LINKER:--exclude-libs,ALL")
 endif()
