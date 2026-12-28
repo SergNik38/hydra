@@ -969,7 +969,8 @@ pub fn pick_executable(shop: &str, object_id: &str, _cx: &mut App) {
                     )
                     .add_filter(&all_files, &["*"])
             } else {
-                dialog.add_filter(&label, &["app"])
+                // macOS runs Windows games (and installers) through Wine
+                dialog.add_filter(&label, &["exe", "app"])
             };
             dialog
                 .set_directory(start)
