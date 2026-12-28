@@ -145,11 +145,9 @@ pub fn find_game_installer(folder: &Path) -> Option<PathBuf> {
     Some(best.path)
 }
 
-/// The download's installer (never on macOS).
+/// The download's installer (a setup/install .exe; on macOS it runs through
+/// the managed Wine runtime).
 pub fn find_download_installer(download: Option<&Download>) -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
     let folder = download_folder_path(download?)?;
     if !folder.is_dir() {
         return None;
@@ -500,7 +498,83 @@ pub fn is_installer_process(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    use serde_json::json;
+
     use super::*;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    /// A uniquely named temporary folder, removed on drop.
+    struct TempFolder(PathBuf);
+
+    impl TempFolder {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "hydra-installer-{name}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            TempFolder(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn download(root: &Path, shop: &str, object_id: &str, folder: &str) -> Download {
+        let mut download = Download::new();
+        download.insert("shop".into(), json!(shop));
+        download.insert("objectId".into(), json!(object_id));
+        download.insert("downloadPath".into(), json!(root.to_string_lossy()));
+        download.insert("folderName".into(), json!(folder));
+        download
+    }
+
+    #[test]
+    fn a_downloaded_folder_with_setup_exe_has_an_installer() {
+        let root = TempFolder::new("setup");
+        let folder = root.path().join("Game");
+        fs::create_dir_all(&folder).unwrap();
+        let setup = folder.join("setup.exe");
+        fs::write(&setup, b"MZ").unwrap();
+
+        let download = download(root.path(), "steam", "10", "Game");
+        assert_eq!(find_download_installer(Some(&download)), Some(setup));
+    }
+
+    #[test]
+    fn has_game_installer_is_true_only_with_an_installer_in_the_folder() {
+        let root = TempFolder::new("has-installer");
+        let db = Db::open(root.path().join("db")).unwrap();
+        let with_installer = root.path().join("WithInstaller");
+        let without_installer = root.path().join("WithoutInstaller");
+        fs::create_dir_all(&with_installer).unwrap();
+        fs::create_dir_all(&without_installer).unwrap();
+        fs::write(with_installer.join("setup.exe"), b"MZ").unwrap();
+        fs::write(without_installer.join("readme.txt"), b"not an installer").unwrap();
+
+        layout::put(&db, &download(root.path(), "steam", "10", "WithInstaller"));
+        layout::put(
+            &db,
+            &download(root.path(), "steam", "20", "WithoutInstaller"),
+        );
+
+        assert!(has_game_installer(&db, "steam", "10"));
+        assert!(!has_game_installer(&db, "steam", "20"));
+        drop(db);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -520,5 +594,23 @@ mod tests {
                 prefix.join(folder).display()
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_game_installed_into_the_wine_prefix_is_a_changed_target_folder() {
+        let root = TempFolder::new("wine-target");
+        let prefix = root.path().join("prefix");
+        let installed = prefix.join("drive_c/Games/Installed Game");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("game.exe"), b"MZ").unwrap();
+
+        let targets = installer_target_directories("", Some(&prefix));
+        let changed = folders_changed_since(&targets, 0, &[]);
+        assert!(
+            changed.contains(&installed),
+            "missing {} in {changed:?}",
+            installed.display()
+        );
     }
 }

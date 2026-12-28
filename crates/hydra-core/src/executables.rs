@@ -110,12 +110,15 @@ pub(crate) fn comparable_name(value: &str) -> Option<String> {
 }
 
 /// The `executables` of one game: Windows keeps the Windows names, Linux has
-/// the Linux and Windows (Wine) ones, other platforms none.
+/// the Linux and Windows (Wine) ones, macOS has the native and Windows
+/// (Wine) ones, other platforms none.
 fn known_from_api(executables: &Value) -> Vec<Known> {
     let systems: &[&str] = if cfg!(windows) {
         &["windows"]
     } else if cfg!(target_os = "linux") {
         &["linux", "windows"]
+    } else if cfg!(target_os = "macos") {
+        &["darwin", "windows"]
     } else {
         &[]
     };
@@ -128,7 +131,8 @@ fn known_from_api(executables: &Value) -> Vec<Known> {
 }
 
 /// The catalogue by object id: Windows keeps win32 entries, Linux keeps
-/// linux and win32 (Wine), other platforms none.
+/// linux and win32 (Wine), macOS keeps darwin and win32 (Wine), other
+/// platforms none.
 pub fn normalize_catalog(response: &Value) -> HashMap<String, Vec<Known>> {
     let Some(map) = response.as_object() else {
         return HashMap::new();
@@ -145,6 +149,8 @@ pub fn normalize_catalog(response: &Value) -> HashMap<String, Vec<Known>> {
                                 os == "win32"
                             } else if cfg!(target_os = "linux") {
                                 os == "linux" || os == "win32"
+                            } else if cfg!(target_os = "macos") {
+                                os == "darwin" || os == "win32"
                             } else {
                                 false
                             }
@@ -757,4 +763,42 @@ pub fn bind(db: &Db, key: &str, executable: &str) -> Option<String> {
         .get("executablePath")
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keeps_native_and_windows_executable_names() {
+        let executables = json!({
+            "windows": [{ "exe": "game.exe", "folder": "Game" }],
+            "linux": [{ "exe": "game-linux" }],
+            "darwin": [{ "exe": "game" }],
+        });
+
+        let known = known_from_api(&executables);
+        let names: Vec<&str> = known.iter().map(|known| known.exe.as_str()).collect();
+        assert_eq!(names, ["game", "game.exe"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_catalogue_keeps_darwin_and_windows_entries() {
+        let response = json!({
+            "10": [
+                { "name": ">folder/game.exe", "os": "win32" },
+                { "name": "folder/game-linux", "os": "linux" },
+                { "name": "NativeGame.app/Contents/MacOS/game", "os": "darwin" },
+            ],
+        });
+
+        let catalogue = normalize_catalog(&response);
+        let names: Vec<&str> = catalogue["10"]
+            .iter()
+            .map(|known| known.exe.as_str())
+            .collect();
+        assert_eq!(names, ["game.exe", "game"]);
+    }
 }
