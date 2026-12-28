@@ -18,9 +18,27 @@ fn text<'a>(map: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
     map?.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
-/// The built-in root: `<userData>/wine-prefixes` (Linux only).
+/// The built-in root: `<userData>/wine-prefixes` (Linux and macOS).
 fn built_in_root(user_data: &Path) -> Option<PathBuf> {
-    cfg!(target_os = "linux").then(|| user_data.join("wine-prefixes"))
+    cfg!(any(target_os = "linux", target_os = "macos")).then(|| user_data.join("wine-prefixes"))
+}
+
+/// An object ID may name one folder under a derived prefix root. Reject
+/// anything that could step outside it.
+fn is_safe_derived_object_id(object_id: &str) -> bool {
+    !object_id.is_empty()
+        && object_id != "."
+        && object_id != ".."
+        && !object_id.contains('/')
+        && !object_id.contains('\\')
+        && !object_id.contains('\0')
+        && matches!(
+            (
+                Path::new(object_id).components().next(),
+                Path::new(object_id).components().nth(1)
+            ),
+            (Some(Component::Normal(_)), None)
+        )
 }
 
 /// The folders a prefix may be found in, in order: Hydra's own userData, then
@@ -55,6 +73,9 @@ pub fn default_prefix_for_game(
     prefs: Option<&Map<String, Value>>,
     object_id: &str,
 ) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") && !is_safe_derived_object_id(object_id) {
+        return None;
+    }
     if let Some(root) = text(prefs, "defaultWinePrefixPath") {
         return Some(Path::new(root).join(object_id));
     }
@@ -322,5 +343,66 @@ mod tests {
             assert_eq!(result, Err(PrefixRootProblem::NotWritable));
             assert!(folder.names().is_empty());
         }
+    }
+
+    #[test]
+    fn derived_object_ids_must_be_one_safe_component() {
+        assert!(is_safe_derived_object_id("12345"));
+        assert!(is_safe_derived_object_id("custom-game_1"));
+        assert!(!is_safe_derived_object_id(""));
+        assert!(!is_safe_derived_object_id("."));
+        assert!(!is_safe_derived_object_id(".."));
+        assert!(!is_safe_derived_object_id("../escape"));
+        assert!(!is_safe_derived_object_id("a/b"));
+        assert!(!is_safe_derived_object_id("a\\b"));
+        assert!(!is_safe_derived_object_id("/absolute"));
+        assert!(!is_safe_derived_object_id("bad\0id"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_built_in_roots_migrate_overrides_and_reject_unsafe_ids() {
+        let base = Folder::new("mac-roots");
+        let user = base.0.join("native");
+        let electron = base.0.join("electron");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&electron).unwrap();
+        let roots = Roots {
+            user_data: user.clone(),
+            electron_user_data: Some(electron.clone()),
+        };
+        assert_eq!(default_root(&roots, None), Some(user.join("wine-prefixes")));
+        assert_eq!(
+            default_prefix_for_game(&roots, None, "123"),
+            Some(user.join("wine-prefixes/123"))
+        );
+        let electron_prefix = electron.join("wine-prefixes/456");
+        std::fs::create_dir_all(&electron_prefix).unwrap();
+        assert_eq!(
+            default_prefix_for_game(&roots, None, "456"),
+            Some(electron_prefix)
+        );
+        for unsafe_id in ["", ".", "..", "../escape", "a/b", "a\\b", "/abs"] {
+            assert_eq!(
+                default_prefix_for_game(&roots, None, unsafe_id),
+                None,
+                "{unsafe_id:?}"
+            );
+        }
+        let custom = base.0.join("custom");
+        let prefs = serde_json::json!({
+            "defaultWinePrefixPath": custom.to_string_lossy(),
+        });
+        let prefs = prefs.as_object();
+        assert_eq!(
+            default_prefix_for_game(&roots, prefs, "789"),
+            Some(custom.join("789"))
+        );
+        assert_eq!(default_prefix_for_game(&roots, prefs, "../bad"), None);
+        assert_eq!(
+            effective_prefix(&roots, prefs, Some("/explicit/prefix"), Some("../bad")),
+            Some(PathBuf::from("/explicit/prefix"))
+        );
+        assert_eq!(legacy_prefix(&roots), None);
     }
 }
