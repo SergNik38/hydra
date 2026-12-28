@@ -348,6 +348,10 @@ fn main() {
     // (Windows and Linux pass them as a launch's arguments)
     if cfg!(target_os = "macos") {
         application.on_open_urls(services::deeplink::on_open_urls);
+        // A Dock / Finder reopen (clicking the app while it has no visible
+        // window) brings a hidden-to-tray window back, even if the tray could
+        // not be created.
+        application.on_reopen(|cx| services::deeplink::show_main_window(cx));
     }
     application
         .with_assets(assets::Assets)
