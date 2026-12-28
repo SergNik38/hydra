@@ -37,13 +37,15 @@ The full Hydra experience is still here: catalogue, library, downloads, achievem
 
 ## Installation
 
-1. Download the latest macOS build from [Releases](https://github.com/SergNik38/hydra/releases/latest).
-2. Open the package and drag **Hydra** to **Applications**.
+1. Download the latest macOS v5 build from [Releases](https://github.com/SergNik38/hydra/releases/latest). Current v5 builds are `Hydra-<version>-<arch>.zip`.
+2. Unzip the download and drag **Hydra** to **Applications**.
 3. The app is ad-hoc signed and not notarized, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 
    ```bash
    xattr -dr com.apple.quarantine /Applications/Hydra.app
    ```
+
+The current app is not self-contained: it loads FFmpeg and dav1d from Homebrew, so those packages are required on the Mac that runs it (see [Building from source](#building-from-source)).
 
 The first Windows game starts a one-time download of the Wine runtime and its components (see [Requirements](#requirements)).
 
@@ -133,11 +135,13 @@ The bridge script downloads vcpkg and its dependency sources on the first run. I
 To build an app bundle:
 
 ```bash
-packaging/macos/package.sh --debug    # debug profile -> dist/Hydra.app
-packaging/macos/package.sh            # release profile -> dist/Hydra.app
+packaging/macos/package.sh --debug    # debug profile -> dist/Hydra.app and zip
+packaging/macos/package.sh            # release profile -> dist/Hydra.app and zip
 ```
 
-`packaging/macos/package.sh` is the release packaging path; run it without `--debug` for a release-profile bundle. It builds for the host architecture only, copies the torrent bridge, 7-Zip and license notices into the app, and ad-hoc signs it. It refuses to overwrite an existing `dist/Hydra.app`. A macOS Legendary is bundled only if you provide a matching local `legendary/darwin/<arch>/legendary`; otherwise Epic is unavailable. The `--debug` bundle still links the Homebrew FFmpeg and dav1d on your machine and is a local development build.
+`packaging/macos/package.sh` is the release packaging path; run it without `--debug` for a release-profile bundle. It builds for the host architecture only and produces `dist/Hydra.app` plus `dist/Hydra-<version>-<arch>.zip`, where `<arch>` is `x64` on Intel and `arm64` on Apple Silicon. The zip is made with `ditto -c -k --keepParent` and contains `Hydra.app` with its signature, symlinks and extended attributes. The script refuses to overwrite an existing app or zip. It copies the torrent bridge, 7-Zip and license notices into the app and ad-hoc signs it. A macOS Legendary is bundled only if you provide a matching local `legendary/darwin/<arch>/legendary`; otherwise Epic is unavailable.
+
+The app is not self-contained yet: both profiles still link the Homebrew FFmpeg and dav1d and their transitive dylibs, which are not copied into the bundle. `tools/bundle.sh` and `cargo run` use the same libraries. Bundle these libraries (and their licenses) before distributing the app to a Mac without the matching Homebrew installs.
 
 ## Contributing
 

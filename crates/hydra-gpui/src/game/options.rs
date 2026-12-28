@@ -1762,7 +1762,13 @@ pub fn reveal(path: &Path) {
             hydra_core::process::command("explorer").arg(path).spawn()
         };
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hydra_core::process::command("/usr/bin/open")
+            .args(macos_open_args(path, path.is_file()))
+            .spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let target = if path.is_file() {
             path.parent().unwrap_or(path)
@@ -1770,5 +1776,37 @@ pub fn reveal(path: &Path) {
             path
         };
         let _ = hydra_core::process::command("xdg-open").arg(target).spawn();
+    }
+}
+
+/// Finder's `open`: `-R` selects a file in its folder, a folder opens.
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_args(path: &Path, is_file: bool) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::with_capacity(2);
+    if is_file {
+        args.push(std::ffi::OsString::from("-R"));
+    }
+    args.push(path.as_os_str().to_os_string());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_reveal_selects_files_and_opens_folders() {
+        let file = Path::new("/Games/Hydra/game.exe");
+        assert_eq!(
+            macos_open_args(file, true),
+            vec![
+                std::ffi::OsString::from("-R"),
+                file.as_os_str().to_os_string()
+            ]
+        );
+        assert_eq!(
+            macos_open_args(file, false),
+            vec![file.as_os_str().to_os_string()]
+        );
     }
 }

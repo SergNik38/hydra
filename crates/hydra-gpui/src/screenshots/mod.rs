@@ -797,7 +797,11 @@ pub fn open_screenshots_folder() {
         let opened = hydra_core::process::command("explorer")
             .arg(&directory)
             .spawn();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let opened = hydra_core::process::command("/usr/bin/open")
+            .arg(&directory)
+            .spawn();
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         let opened = hydra_core::process::command("xdg-open")
             .arg(&directory)
             .spawn();

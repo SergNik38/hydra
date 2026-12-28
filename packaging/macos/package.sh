@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build a macOS Hydra.app for the host architecture in dist/Hydra.app.
-# Usage: packaging/macos/package.sh [--debug]
+# Build a macOS Hydra.app and a Hydra-<version>-<arch>.zip for the host
+# architecture in dist/. Usage: packaging/macos/package.sh [--debug]
 # HYDRA_TORRENT_LIB_DIR defaults to
 # crates/hydra-torrent/bridge/build/macos-<arch>/stage/lib and must contain
 # libhydra_torrent_bridge.dylib; cargo's build script copies it into the profile
 # beside hydra. A local Legendary is bundled when
 # legendary/darwin/<arch>/legendary (or $HYDRA_LEGENDARY_DIR/legendary) exists
 # and matches the pinned SHA-256 in the Legendary manifest. Nothing is
-# downloaded. Local dev builds still depend on Homebrew FFmpeg and dav1d.
+# downloaded. The app links the build machine's Homebrew FFmpeg and dav1d
+# (and their transitive dylibs); they are not bundled yet.
 set -euo pipefail
 
 die() { echo "package.sh: $*" >&2; exit 1; }
@@ -47,10 +48,14 @@ VERSION=$(tr -d '[:space:]' < "$REPO/VERSION")
 [[ "$VERSION" =~ ^[0-9A-Za-z._-]+$ ]] || die "unsupported VERSION: $VERSION"
 
 case "$HOST_ARCH" in
-  arm64|aarch64) LEGENDARY_ARCH=arm64 ;;
-  x86_64) LEGENDARY_ARCH=x64 ;;
+  arm64|aarch64) LEGENDARY_ARCH=arm64; ARTIFACT_ARCH=arm64 ;;
+  x86_64) LEGENDARY_ARCH=x64; ARTIFACT_ARCH=x64 ;;
   *) die "unsupported host architecture: $HOST_ARCH" ;;
 esac
+ZIP_OUT="$OUT_BASE/Hydra-$VERSION-$ARTIFACT_ARCH.zip"
+if [ -L "$ZIP_OUT" ] || [ -e "$ZIP_OUT" ]; then
+  die "refusing to overwrite existing $ZIP_OUT; move it aside first"
+fi
 
 TARGET="${CARGO_TARGET_DIR:-$REPO/target}"
 mkdir -p "$TARGET"
@@ -82,7 +87,11 @@ done
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/hydra-macos.XXXXXX")
 touch "$STAGE/.hydra-stage"
+ZIP_TMP=""
 cleanup() {
+  if [ -n "${ZIP_TMP:-}" ] && [ -f "$ZIP_TMP" ]; then
+    rm -f -- "$ZIP_TMP"
+  fi
   if [ -n "${STAGE:-}" ] && [ -f "$STAGE/.hydra-stage" ]; then
     rm -rf -- "$STAGE"
   fi
@@ -154,5 +163,17 @@ mkdir -p "$OUT_BASE"
 if [ -e "$APP_OUT" ] || [ -L "$APP_OUT" ]; then
   die "output appeared while packaging: $APP_OUT"
 fi
+if [ -e "$ZIP_OUT" ] || [ -L "$ZIP_OUT" ]; then
+  die "output appeared while packaging: $ZIP_OUT"
+fi
 mv "$APP" "$APP_OUT"
+ZIP_TMP=$(mktemp "$OUT_BASE/.Hydra-zip.XXXXXX")
+ditto -c -k --keepParent "$APP_OUT" "$ZIP_TMP"
+if [ -e "$ZIP_OUT" ] || [ -L "$ZIP_OUT" ]; then
+  die "output appeared while packaging: $ZIP_OUT"
+fi
+mv "$ZIP_TMP" "$ZIP_OUT"
+chmod 644 "$ZIP_OUT"
+ZIP_TMP=""
 echo "$APP_OUT"
+echo "$ZIP_OUT"
