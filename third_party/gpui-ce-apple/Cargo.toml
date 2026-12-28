@@ -1,0 +1,139 @@
+[package]
+name = "gpui_ce_apple"
+version = "0.3.0"
+description = "A community fork of Zed's GPU-accelerated UI framework"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+name = "gpui_apple"
+path = "src/gpui_apple.rs"
+doctest = false
+
+[features]
+default = []
+# Kept for feature compatibility; gpui_render now supplies the native shader artifacts.
+runtime_shaders = []
+bench-support = ["gpui/bench-support"]
+test-support = ["gpui/test-support"]
+# Retained for compatibility; the Parley text system is built on Apple targets.
+font-kit = []
+
+[dependencies]
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false }
+gpui_render = { package = "gpui_ce_render", version = "0.3.0" }
+wgsl-rs = { version = "=0.1.0-beta.1", default-features = false, features = ["validation"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+anyhow = "1.0.86"
+async-task = "4.7"
+block2 = "0.6"
+collections = { package = "gpui_ce_collections", version = "0.3.0" }
+core-foundation = "=0.10.0"
+core-foundation-sys = "0.8.6"
+core-graphics = "0.24"
+core-text = "21"
+derive_more = { version = "2.1.1", features = [
+    "add",
+    "add_assign",
+    "deref",
+    "deref_mut",
+    "display",
+    "from_str",
+    "mul",
+    "mul_assign",
+    "not",
+] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+etagere = "0.2"
+foreign-types = "0.5"
+futures = "0.3.34"
+gpui_parley = { package = "gpui_ce_parley", version = "0.3.0", default-features = false, features = ["system-fonts"] }
+gpui_util = { package = "gpui_ce_util", version = "0.3.0" }
+image = { version = "0.25.1", default-features = false, features = ["gif", "webp"] }
+libc = "0.2"
+log = { version = "0.4.16", features = ["kv_unstable_serde", "serde"] }
+mach2 = "0.6"
+metal = "0.33"
+objc2 = "0.6"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "CFData",
+    "CFDictionary",
+    "CFString",
+    "CFNumber",
+    "CFBase",
+] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = [
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVMetalTexture",
+    "CVMetalTextureCache",
+    "CVReturn",
+    "objc2",
+    "objc2-metal",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "NSArray",
+    "NSAutoreleasePool",
+    "NSAttributedString",
+    "NSBundle",
+    "NSCoder",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSNull",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSSet",
+    "NSString",
+    "NSThread",
+    "NSURL",
+    "NSUndoManager",
+    "NSUserDefaults",
+    "NSValue",
+    "objc2-core-foundation",
+    "std",
+    "NSThread",
+    "NSNotification",
+    "NSOperation",
+    "NSProcessInfo",
+    "block2",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLTexture",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "CALayer",
+    "CAMetalLayer",
+] }
+objc2-security = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "SecBase",
+    "SecItem",
+] }
+parking_lot = "0.12.1"
+pathfinder_geometry = "0.5"
+skrifa = "0.44.0"
+smallvec = { version = "1.6", features = ["union", "const_new"] }
+thiserror = "2.0.12"
+font-kit = { version = "0.14.1-zed", package = "zed-font-kit", features = ["source"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["test-support"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = [
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVBase",
+] }
