@@ -4,7 +4,7 @@
 //! UI state without doing anything. The Electron app's database is only read
 //! (copied without its `LOCK`), so the Electron app keeps working.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::local_storage::{self, copy_dir_without_lock};
 use crate::{Db, Error, Result, keys};
@@ -34,13 +34,33 @@ fn has_data(dir: &Path) -> bool {
     })
 }
 
+/// Rejects anything that isn't a single, plain path component, so a name can
+/// never escape the directories it is joined to.
+fn validate_db_name(db_name: &str) -> Result<()> {
+    let mut components = Path::new(db_name).components();
+    let valid = !db_name.is_empty()
+        && !db_name.contains(['/', '\\', '\0'])
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none();
+    if valid {
+        Ok(())
+    } else {
+        Err(Error(format!("invalid database name: {db_name:?}")))
+    }
+}
+
 /// Opens `<native>/<db name>`, importing from `<electron>/<db name>` first
 /// when Hydra has no database yet.
+///
+/// `db_name` must be a single, plain path component; names that could escape
+/// the passed directories are rejected before anything is read, written or
+/// removed.
 pub fn open_or_import(
     native_dir: &Path,
     electron_dir: Option<&Path>,
     db_name: &str,
 ) -> Result<(Db, Origin)> {
+    validate_db_name(db_name)?;
     let target = native_dir.join(db_name);
     if target.join("CURRENT").exists() || has_data(&target) {
         return Ok((Db::open(&target)?, Origin::Existing));
@@ -160,6 +180,54 @@ mod tests {
         let mut out = BTreeMap::new();
         walk(root, root, &mut out);
         out
+    }
+
+    #[test]
+    fn rejects_database_names_that_escape_the_passed_directories() {
+        let fixture = Fixture::new();
+        let electron = fixture.root.join("hydralauncher");
+        let native = fixture.root.join("hydralauncher-native");
+        std::fs::create_dir_all(&electron).unwrap();
+        std::fs::create_dir_all(&native).unwrap();
+
+        // A `..` name would point at these siblings of the native directory;
+        // the import must reject the name before touching either of them.
+        let escaped_target = fixture.root.join("value");
+        let escaped_staging = fixture.root.join("value.importing");
+        std::fs::create_dir_all(&escaped_target).unwrap();
+        std::fs::create_dir_all(&escaped_staging).unwrap();
+        std::fs::write(escaped_target.join("keep"), b"target").unwrap();
+        std::fs::write(escaped_staging.join("keep"), b"staging").unwrap();
+        let source_before = snapshot(&electron);
+        let target_before = snapshot(&native);
+
+        for db_name in [
+            "",
+            ".",
+            "..",
+            "../value",
+            "nested/db",
+            "nested\\db",
+            "/absolute",
+            "c:\\absolute",
+            "nul\0name",
+        ] {
+            assert!(
+                open_or_import(&native, Some(&electron), db_name).is_err(),
+                "expected {db_name:?} to be rejected"
+            );
+        }
+
+        assert_eq!(
+            std::fs::read(escaped_target.join("keep")).unwrap(),
+            b"target"
+        );
+        assert_eq!(
+            std::fs::read(escaped_staging.join("keep")).unwrap(),
+            b"staging"
+        );
+        assert_eq!(snapshot(&electron), source_before);
+        assert_eq!(snapshot(&native), target_before);
     }
 
     #[test]
