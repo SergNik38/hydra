@@ -12,7 +12,11 @@ use hydra_db::{Db, keys};
 use serde_json::Value;
 
 /// A recently played game in the menu.
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[derive(Clone)]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 struct RecentGame {
     label: String,
     executable: String,
@@ -22,7 +26,10 @@ struct RecentGame {
 }
 
 /// The six most recently played games with an executable.
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 fn recent_games(db: &Db) -> Vec<RecentGame> {
     let mut games: Vec<Value> = db
         .entries_where::<Value>(keys::GAMES, |_, g| {
@@ -67,7 +74,10 @@ fn recent_games(db: &Db) -> Vec<RecentGame> {
 }
 
 /// The title, cut at 32 characters (the menu grows to fit it).
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 fn label(title: &str) -> String {
     const MAX: usize = 32;
     if title.chars().count() > MAX {
@@ -78,14 +88,21 @@ fn label(title: &str) -> String {
 }
 
 /// The menu actions, run on the UI thread.
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Open,
     Game(String),
     Quit,
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) fn run(action: Action, cx: &mut gpui::App) {
     super::analytics::pressed(match action {
         Action::Open => "tray_open",
@@ -673,14 +690,281 @@ mod imp {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+// The macOS menu-item ids and their pure id -> action resolution. Kept at the
+// top level (not inside `mod imp`) so the mapping is unit-testable without a
+// running status item, and shared by the macOS backend and the tests.
+//
+// A generation counter prefixes every game id, so a menu event from an
+// already-replaced menu never resolves to a game from a later refresh: the
+// stale id's generation won't match the current one.
+#[cfg(any(target_os = "macos", test))]
+const OPEN_ID: &str = "hydra:open";
+#[cfg(any(target_os = "macos", test))]
+const QUIT_ID: &str = "hydra:quit";
+
+#[cfg(any(target_os = "macos", test))]
+fn game_id(generation: u64, index: usize) -> String {
+    format!("hydra:game:{generation}:{index}")
+}
+
+/// Resolve a menu event id to the action it should run, against the games of
+/// one refresh generation. Pure, so it is unit-tested without a tray.
+#[cfg(any(target_os = "macos", test))]
+fn resolve(generation: u64, id: &str, games: &[RecentGame]) -> Option<Action> {
+    match id {
+        OPEN_ID => Some(Action::Open),
+        QUIT_ID => Some(Action::Quit),
+        _ => {
+            let prefix = format!("hydra:game:{generation}:");
+            let index = id.strip_prefix(&prefix)?.parse::<usize>().ok()?;
+            games.get(index).map(|g| Action::Game(g.executable.clone()))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+    use super::{Action, OPEN_ID, QUIT_ID, RecentGame, game_id, resolve};
+    use crate::app;
+
+    /// The black-on-transparent icon: macOS renders template icons (black
+    /// pixels + alpha) in the menu bar's own color for both light and dark
+    /// appearance. `tray-icon.png` is the light logo (white glyphs, for a
+    /// dark taskbar) and would render as an opaque white blob as a template.
+    static TRAY_ICON_TEMPLATE: &[u8] = include_bytes!("../../../../resources/tray-icon-dark.png");
+
+    /// The tray icon, alive while the status item is up.
+    thread_local! {
+        static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    }
+
+    /// The menu event handler resolves ids against the current menu's games.
+    /// Replaced atomically on every refresh, so a stale event never reads a
+    /// game from a different (newer or older) refresh.
+    static CURRENT: Mutex<Option<(u64, Arc<Vec<RecentGame>>)>> = Mutex::new(None);
+
+    /// The latest refresh: an older one that finishes after it is dropped.
+    static REFRESHES: AtomicU64 = AtomicU64::new(0);
+
+    /// The template icon decoded once, as an RGBA buffer for `Icon::from_rgba`.
+    fn icon() -> Option<Icon> {
+        let image = image::load_from_memory(TRAY_ICON_TEMPLATE)
+            .ok()?
+            .into_rgba8();
+        let (width, height) = image.dimensions();
+        Icon::from_rgba(image.into_raw(), width, height).ok()
+    }
+
+    pub fn init() {
+        // A menu is set on the first refresh. Both left and right click open
+        // it (the default on macOS), matching the native menu-bar behavior.
+        let mut builder = TrayIconBuilder::new()
+            .with_tooltip("Hydra Launcher")
+            .with_icon_as_template(true);
+        if let Some(icon) = icon() {
+            builder = builder.with_icon(icon);
+        }
+        let tray = match builder.build() {
+            Ok(tray) => tray,
+            Err(error) => {
+                log::error!("Failed to create the macOS tray icon: {error}");
+                return;
+            }
+        };
+        // A menu event (an AppKit menu item action) arrives on the main
+        // thread; route it through the UI thread's queue like every other
+        // tray backend does, then run the action on the app.
+        MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+            let id = event.id().0.clone();
+            let action = CURRENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|(generation, games)| resolve(*generation, &id, games));
+            if let Some(action) = action {
+                crate::ui_thread::invoke(move |cx| super::run(action, cx));
+            }
+        }));
+        TRAY.with(|t| *t.borrow_mut() = Some(tray));
+        refresh();
+    }
+
+    fn open_label() -> String {
+        app::tr("system_tray.open").to_string()
+    }
+
+    fn quit_label() -> String {
+        app::tr("system_tray.quit").to_string()
+    }
+
+    fn recent_label() -> String {
+        app::tr("system_tray.recent_games").to_string()
+    }
+
+    /// Build the menu for one refresh and install it, updating the current
+    /// generation + games atomically so the handler resolves against it.
+    fn build_menu(generation: u64, games: &[RecentGame]) {
+        let mut items: Vec<Box<dyn IsMenuItem>> = Vec::new();
+
+        // "Recent games" submenu with the up-to-six games.
+        let recent = Submenu::new(recent_label(), !games.is_empty());
+        let mut game_refs: Vec<MenuItem> = Vec::new();
+        for (index, game) in games.iter().enumerate() {
+            let id = game_id(generation, index);
+            game_refs.push(MenuItem::with_id(id, game.label.clone(), true, None));
+        }
+        let refs: Vec<&dyn IsMenuItem> = game_refs.iter().map(|i| i as &dyn IsMenuItem).collect();
+        let _ = recent.append_items(&refs);
+        items.push(Box::new(recent));
+
+        items.push(Box::new(PredefinedMenuItem::separator()));
+
+        items.push(Box::new(MenuItem::with_id(
+            OPEN_ID,
+            open_label(),
+            true,
+            None,
+        )));
+        items.push(Box::new(MenuItem::with_id(
+            QUIT_ID,
+            quit_label(),
+            true,
+            None,
+        )));
+
+        let menu = Menu::new();
+        let refs: Vec<&dyn IsMenuItem> = items.iter().map(|i| i.as_ref()).collect();
+        let _ = menu.append_items(&refs);
+
+        // Publish the new menu's games before the menu, so the handler (which
+        // runs later, on the main thread) always resolves against a consistent
+        // generation + games pair.
+        {
+            let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            *current = Some((generation, Arc::new(games.to_vec())));
+        }
+        TRAY.with(|t| {
+            if let Some(tray) = t.borrow().as_ref() {
+                tray.set_menu(Some(Box::new(menu)));
+            }
+        });
+    }
+
+    /// Read the recent games again, off the UI thread (reading every game
+    /// record stalls frames), then rebuild the menu and its id mapping.
+    pub fn refresh() {
+        if !available() {
+            return;
+        }
+        let asked = REFRESHES.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = asked;
+        let db = app::db();
+        crate::ui_thread::spawn(
+            "tray-games",
+            move || super::recent_games(&db),
+            move |games, _| {
+                if REFRESHES.load(Ordering::Relaxed) != asked {
+                    return;
+                }
+                build_menu(generation, &games);
+            },
+        );
+    }
+
+    pub fn available() -> bool {
+        TRAY.with(|t| t.borrow().is_some())
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use imp::{available, init, refresh};
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn init() {}
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn refresh() {}
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn available() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(label: &str, executable: &str) -> RecentGame {
+        RecentGame {
+            label: label.to_string(),
+            executable: executable.to_string(),
+            icon_url: None,
+        }
+    }
+
+    #[test]
+    fn label_cuts_at_32_chars() {
+        assert_eq!(label("Short"), "Short");
+        // 32 chars stay whole, no ellipsis
+        let exact = "a".repeat(32);
+        assert_eq!(label(&exact), exact);
+        // 33 chars: 32 kept plus an ellipsis
+        let over = "b".repeat(33);
+        assert_eq!(label(&over), format!("{}…", "b".repeat(32)));
+        // chars, not bytes: 32 chars where the last is multibyte stay whole
+        let wide = format!("{}é", "c".repeat(31));
+        assert_eq!(label(&wide), wide);
+        // 33 chars (the last two multibyte) cut to the first 32 chars plus an
+        // ellipsis, never splitting a multibyte char: the 32nd char "é" stays
+        let wide_over = format!("{}éé", "c".repeat(31));
+        let cut = label(&wide_over);
+        assert_eq!(cut, format!("{}é…", "c".repeat(31)));
+        assert_eq!(cut.chars().count(), 33);
+    }
+
+    // The menu id -> action mapping is the pure core of the macOS backend:
+    // verify ids resolve to the right action and stale generations never
+    // collide with the current one.
+    #[test]
+    fn resolve_routes_ids_to_actions() {
+        let games = vec![game("A", "/a"), game("B", "/b")];
+        let generation = 7u64;
+
+        assert_eq!(resolve(generation, OPEN_ID, &games), Some(Action::Open));
+        assert_eq!(resolve(generation, QUIT_ID, &games), Some(Action::Quit));
+        assert_eq!(
+            resolve(generation, &game_id(generation, 0), &games),
+            Some(Action::Game("/a".into()))
+        );
+        assert_eq!(
+            resolve(generation, &game_id(generation, 1), &games),
+            Some(Action::Game("/b".into()))
+        );
+
+        // a stale generation's game id doesn't resolve against the current one
+        assert_eq!(
+            resolve(generation, &game_id(generation + 1, 0), &games),
+            None
+        );
+        assert_eq!(
+            resolve(generation, &game_id(generation - 1, 0), &games),
+            None
+        );
+        // out-of-range index resolves to nothing
+        assert_eq!(resolve(generation, &game_id(generation, 99), &games), None);
+        // an unknown id resolves to nothing
+        assert_eq!(resolve(generation, "not-an-id", &games), None);
+    }
+
+    #[test]
+    fn resolve_empty_games() {
+        let generation = 3u64;
+        assert_eq!(resolve(generation, OPEN_ID, &[]), Some(Action::Open));
+        assert_eq!(resolve(generation, &game_id(generation, 0), &[]), None);
+    }
 }

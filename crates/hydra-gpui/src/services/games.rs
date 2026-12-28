@@ -227,6 +227,9 @@ fn on_running(running: Vec<Running>, cx: &mut App) {
     }
     if watcher_session
         && super::prefs::flag(&super::prefs::get(), "hideToTrayOnGameStart")
+        // only hide when there is a tray to bring the window back from
+        // (otherwise a started game strands the user with a hidden app)
+        && super::tray::available()
         && let Some(window) = shell::main_window(cx)
     {
         log::info!("[ProcessWatcher] A game started, hiding Hydra to the tray");
