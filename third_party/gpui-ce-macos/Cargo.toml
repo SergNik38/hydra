@@ -1,0 +1,157 @@
+[package]
+name = "gpui_ce_macos"
+version = "0.3.0"
+description = "A community fork of Zed's GPU-accelerated UI framework"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+name = "gpui_ce_macos"
+path = "src/gpui_macos.rs"
+doctest = false
+
+[features]
+default = []
+bench-support = ["gpui/bench-support", "gpui_apple/bench-support"]
+test-support = [
+    "gpui/test-support",
+    "gpui_apple/test-support",
+    "gpui_wgpu?/test-support",
+]
+runtime_shaders = ["gpui_apple/runtime_shaders"]
+font-kit = ["gpui_apple/font-kit"]
+screen-capture = [
+    "gpui/screen-capture",
+    "dep:objc2-core-graphics",
+    "dep:objc2-core-media",
+    "dep:objc2-screen-capture-kit",
+]
+# Draw windows with the WGPU renderer instead of Metal, so applications can
+# share its device and composite their own WGPU textures (with gpui's
+# `custom-gpu` feature).
+wgpu = ["dep:gpui_wgpu"]
+
+[dependencies]
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accesskit = { version = "0.24.1", features = ["enumn"] }
+accesskit_macos = "0.26.0"
+anyhow = "1.0.86"
+block2 = "0.6"
+cocoa = "=0.26.0"
+collections = { package = "gpui_ce_collections", version = "0.3.0" }
+core-foundation = "=0.10.0"
+core-foundation-sys = "0.8.6"
+core-graphics = "0.24"
+core-text = "21"
+ctor = "1.0.12"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2", "objc2"] }
+etagere = "0.2"
+foreign-types = "0.5"
+futures = "0.3.34"
+gpui_apple = { package = "gpui_ce_apple", version = "0.3.0" }
+gpui_parley = { package = "gpui_ce_parley", version = "0.3.0", default-features = false, features = ["system-fonts"] }
+gpui_util = { package = "gpui_ce_util", version = "0.3.0" }
+gpui_wgpu = { package = "gpui_ce_wgpu", version = "0.3.0", optional = true }
+image = { version = "0.25.1", default-features = false, features = ["gif", "webp"] }
+itertools = "0.14.0"
+log = { version = "0.4.16", features = ["kv_unstable_serde", "serde"] }
+metal = "0.33"
+objc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "NSAlert",
+    "NSApplication",
+    "NSDocumentController",
+    "NSAppearance",
+    "NSButton",
+    "NSCell",
+    "NSControl",
+    "NSEvent",
+    "NSGraphics",
+    "NSHapticFeedback",
+    "NSCursor",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSImage",
+    "NSPanel",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSSavePanel",
+    "NSScroller",
+    "NSWorkspace",
+    "NSVisualEffectView",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSTextInputClient",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "block2",
+] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGDirectDisplay"], optional = true }
+objc2-core-media = { version = "0.3", default-features = false, features = ["CMSampleBuffer", "objc2"], optional = true }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVHostTime"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "NSArray",
+    "NSAutoreleasePool",
+    "NSAttributedString",
+    "NSBundle",
+    "NSCoder",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSNull",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSSet",
+    "NSString",
+    "NSThread",
+    "NSURL",
+    "NSUndoManager",
+    "NSUserDefaults",
+    "NSValue",
+    "objc2-core-foundation",
+    "std",
+] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+], optional = true }
+objc2-user-notifications = "0.3"
+palette = { version = "0.7.6", features = ["serializing"] }
+parking_lot = "0.12.1"
+raw-window-handle = "0.6"
+scheduler = { package = "gpui_ce_scheduler", version = "0.3.0" }
+semver = { version = "1.0", features = ["serde"] }
+skrifa = "0.44.0"
+smallvec = { version = "1.6", features = ["union", "const_new"] }
+strum = { version = "0.28", features = ["derive"] }
+url = "2.2"
+uuid = { version = "1.1.2", features = ["v4", "v5", "v7", "serde"] }
+font-kit = { version = "0.14.1-zed", package = "zed-font-kit" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["test-support"] }
+gpui_apple = { package = "gpui_ce_apple", version = "0.3.0", features = ["test-support"] }
