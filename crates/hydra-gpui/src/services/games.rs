@@ -360,6 +360,8 @@ pub fn play_member(
     let (shop, object_id) = (shop.to_string(), object_id.to_string());
     let (steam_shop, steam_app_id) = (shop == "steam", object_id.clone());
     let analytics_shop = Shop::from(shop.as_str());
+    let windows_executable =
+        cfg!(target_os = "macos") && hydra_launch::is_windows_executable(&executable);
     ui_thread::spawn(
         "launch-game",
         move || {
@@ -420,6 +422,14 @@ pub fn play_member(
             Some(Err(error)) => {
                 crate::game_launcher::close(cx);
                 log::error!("Failed to start game: {error}");
+                if windows_executable {
+                    toast::error_with(
+                        tr("game_launcher.compatibility_layer_failed"),
+                        error,
+                        toast::DEFAULT_MS,
+                        cx,
+                    );
+                }
             }
         },
     );
