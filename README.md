@@ -27,6 +27,7 @@ Most of the Hydra experience is still here: catalogue, library, downloads, achie
 
 - **Windows games on macOS** — Hydra downloads and manages its own Wine runtime (Wine Staging 11.18 from [Gcenx](https://github.com/Gcenx/macOS_Wine_builds)), creates a separate Wine prefix for every game, and installs DXVK plus the Visual C++ and OpenAL redistributables in it.
 - **Launch, playtime and Stop** — Windows games run through the managed runtime and native `.app` games run directly. Hydra tracks playtime, and the Stop button closes the game and its Wine processes.
+- **Menu-bar tray** — the app has a native macOS menu-bar icon with recent games, Open and Quit. Closing the window hides Hydra to the tray; using `--hidden` or autostart can start it without a window. If the tray cannot be created, closing still quits and clicking the app icon restores a hidden window.
 - **Windows installers** — `setup.exe` installers run through the same Wine, and Hydra finds the installed game when the installer finishes.
 - **Native Mac games** — launch `.app` bundles from your library and track them like any other game.
 - **Cloud saves inside Wine prefixes** — save files of Windows games are found where Wine keeps them, so cloud saves work for Wine-hosted games too.
@@ -85,10 +86,11 @@ Only the database and local storage are imported. Sessions kept by Electron's em
 | Windows games via Wine | ✅ Managed Wine Staging 11.18, per-game prefixes, DXVK and Visual C++/OpenAL redistributables |
 | Windows installers | ✅ `setup.exe` runs through the managed Wine, with the installed game found afterwards |
 | Launch, Stop and playtime | ✅ Windows games and native `.app` games |
+| Menu-bar tray | ✅ Native macOS menu bar with recent games, Open, Quit; close-to-tray and hidden start |
 | Cloud saves in Wine prefixes | ✅ |
 | v4 data migration | ⚠️ Database, local storage, Wine runtime and prefixes carry over. Steam web sessions and encrypted emulator credentials do not; sign in again if prompted |
 | Profile page | ⚠️ Native GPUI Profile layout. Upstream's embedded web-profile layout is disabled on macOS |
-| Screenshots, custom notification cards, overlay | ❌ Screen capture/hotkey, custom in-app achievement cards and click actions on notifications are not ported yet; the in-game overlay is Windows/Linux only |
+| Screenshots, custom notification cards | ❌ Screen capture/hotkey, custom in-app achievement cards and click actions on notifications are not ported yet |
 | Distribution | ⚠️ The zip is not self-contained yet: FFmpeg and dav1d from Homebrew are required on the Mac that runs it |
 | Windows compatibility | ⚠️ Depends on the game. Games with kernel-level anti-cheat do not work. |
 | Epic Games Store | ⚠️ Unbundled and untested on macOS. Sign-in and import require a macOS Legendary build that the packaging does not fetch; managed Epic installs and launches are not supported on macOS. |
