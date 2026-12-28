@@ -633,7 +633,6 @@ fn launch_windows_binary_on_macos(
     command
         .args(&resolved.args)
         .current_dir(working_directory(executable))
-        .env("WINEPREFIX", prefix)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -642,6 +641,9 @@ fn launch_windows_binary_on_macos(
         None => command.envs(overlay::disabled_environment()),
     };
     command.envs(&resolved.env);
+    // After the resolved launch environment, so the game and the cloud-save
+    // restore always use the same prefix.
+    command.env("WINEPREFIX", prefix);
     command.envs(overlay::preload_environment(
         overlay.and_then(overlay::Prepared::preload),
         &resolved.env,
@@ -828,6 +830,7 @@ pub fn launch_game(
             "Launching {key} with the macOS Wine runtime: prefix {:?}",
             prefix
         );
+        launcher_status::report_umu(&key, launcher_status::UmuStatus::Progress(None));
         let wine_binary = match mac_wine::prepare_prefix(&prefix) {
             Ok(binary) => binary,
             Err(error) => {
@@ -1077,10 +1080,70 @@ fn process_has_prefix_evidence(process: &processes::ProcessInfo) -> bool {
         || process.wine_prefix_path.is_some()
 }
 
+/// Exact (canonical-aware) equality for a macOS executable path.
+fn same_macos_executable_path(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let paths = linux_match::PathCache::global();
+    let canonical = |path: &str| {
+        std::fs::canonicalize(path).map_or_else(
+            |_| paths.canonical_executable(path),
+            |real| real.to_string_lossy().into_owned(),
+        )
+    };
+    canonical(left).eq_ignore_ascii_case(&canonical(right))
+}
+
+/// Exact (canonical-aware) equality for a macOS Wine prefix directory.
+fn same_macos_prefix(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let paths = linux_match::PathCache::global();
+    let normalize = |path: &str| {
+        linux_match::normalize(&paths.canonical_directory(path))
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    normalize(left) == normalize(right)
+}
+
+/// A macOS Wine game process is proven only by the PE executable it runs and
+/// its matching WINEPREFIX. A PID, a basename, a cwd or the prefix alone
+/// never suffices.
+fn macos_wine_process_matches(
+    process: &processes::ProcessInfo,
+    targets: &[String],
+    expected_prefix: &str,
+) -> bool {
+    let Some(pe) = process
+        .pe_executable_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    else {
+        return false;
+    };
+    if !targets
+        .iter()
+        .any(|target| is_windows_executable(target) && same_macos_executable_path(target, pe))
+    {
+        return false;
+    }
+    let prefix = process
+        .wine_prefix_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .or_else(|| process.env("WINEPREFIX"));
+    prefix.is_some_and(|prefix| same_macos_prefix(prefix, expected_prefix))
+}
+
 /// Stops the processes running the game. Windows matches the executable
 /// paths; Linux also takes processes in the game's folder, the AppImage, the
 /// launched pid, and (for Windows executables) the Wine process in the
-/// game's folder and prefix.
+/// game's folder and prefix. On macOS a Windows executable's Wine process is
+/// closed only with both its PE executable path and matching WINEPREFIX; a
+/// pid, basename, cwd or prefix alone never closes it.
 pub fn close_game(db: &Db, shop: &str, object_id: &str) {
     let key = format!("{shop}:{object_id}");
     let Some(game) = db.get_in::<Value>(keys::GAMES, &key) else {
@@ -1111,6 +1174,20 @@ pub fn close_game(db: &Db, shop: &str, object_id: &str) {
     }
     let launched_pid = watcher::launched_pid(&key);
     let linux = cfg!(target_os = "linux");
+    let mac_wine_targets: Vec<String> = if cfg!(target_os = "macos") {
+        targets
+            .iter()
+            .filter(|target| is_windows_executable(target))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mac_wine_expected_prefix = if cfg!(target_os = "macos") && !mac_wine_targets.is_empty() {
+        expected_game_prefix(db, &game, object_id)
+    } else {
+        None
+    };
     let list = processes::list();
     let target_paths: Vec<linux_match::ResolvedExecutable> = if linux {
         targets
@@ -1186,6 +1263,10 @@ pub fn close_game(db: &Db, shop: &str, object_id: &str) {
                 targets
                     .iter()
                     .any(|target| p.exe.as_deref().is_some_and(|exe| same_path(exe, target)))
+                    || (cfg!(target_os = "macos")
+                        && mac_wine_expected_prefix.as_deref().is_some_and(|prefix| {
+                            macos_wine_process_matches(p, &mac_wine_targets, prefix)
+                        }))
             };
             let launched = linux
                 && Some(p.pid) == launched_pid
@@ -1303,5 +1384,128 @@ pub fn same_path(a: &str, b: &str) -> bool {
         linux_match::same_path_or_canonical(a, b)
     } else {
         a == b
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_wine_close_tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "hydra-macos-wine-close-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn process(
+        pe_executable_path: Option<&str>,
+        wine_prefix_path: Option<&str>,
+        env_prefix: Option<&str>,
+    ) -> processes::ProcessInfo {
+        let mut environ = HashMap::new();
+        if let Some(prefix) = env_prefix {
+            environ.insert("WINEPREFIX".to_string(), prefix.to_string());
+        }
+        processes::ProcessInfo {
+            pid: 42,
+            name: "Game.exe".into(),
+            pe_executable_path: pe_executable_path.map(str::to_string),
+            wine_prefix_path: wine_prefix_path.map(str::to_string),
+            environ,
+            ..processes::ProcessInfo::default()
+        }
+    }
+
+    #[test]
+    fn mac_wine_close_needs_both_pe_target_and_matching_prefix() {
+        let folder = Folder::new("evidence");
+        let prefix = folder.0.join("prefixes/demo");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let other_prefix = folder.0.join("prefixes/other");
+        std::fs::create_dir_all(&other_prefix).unwrap();
+        let expected = prefix.to_string_lossy().into_owned();
+        let target = "/Games/Demo/Game.exe".to_string();
+        let targets = vec![target.clone()];
+
+        assert!(macos_wine_process_matches(
+            &process(Some(&target), Some(&expected), None),
+            &targets,
+            &expected
+        ));
+        // Case-insensitive PE path and the WINEPREFIX environment fallback.
+        assert!(macos_wine_process_matches(
+            &process(Some("/games/demo/game.exe"), None, Some(&expected)),
+            &targets,
+            &expected
+        ));
+        // Wrong prefix.
+        assert!(!macos_wine_process_matches(
+            &process(Some(&target), Some(&other_prefix.to_string_lossy()), None),
+            &targets,
+            &expected
+        ));
+        // Wrong target.
+        assert!(!macos_wine_process_matches(
+            &process(Some("/Games/Other/Other.exe"), Some(&expected), None),
+            &targets,
+            &expected
+        ));
+        // Missing evidence.
+        assert!(!macos_wine_process_matches(
+            &process(None, Some(&expected), None),
+            &targets,
+            &expected
+        ));
+        assert!(!macos_wine_process_matches(
+            &process(Some(&target), None, None),
+            &targets,
+            &expected
+        ));
+        // A prefix alone never proves the process is the game.
+        assert!(!macos_wine_process_matches(
+            &process(None, None, Some(&expected)),
+            &targets,
+            &expected
+        ));
+    }
+
+    #[test]
+    fn mac_wine_close_accepts_canonical_path_aliases() {
+        let folder = Folder::new("aliases");
+        let prefix = folder.0.join("prefix");
+        let real_prefix = folder.0.join("real-prefix");
+        std::fs::create_dir_all(&real_prefix).unwrap();
+        std::os::unix::fs::symlink(&real_prefix, &prefix).unwrap();
+        let games = folder.0.join("Games");
+        std::fs::create_dir_all(&games).unwrap();
+        let real_game = games.join("Game.exe");
+        std::fs::write(&real_game, b"MZfixture").unwrap();
+        let alias = games.join("Alias.exe");
+        std::os::unix::fs::symlink(&real_game, &alias).unwrap();
+
+        let targets = vec![alias.to_string_lossy().into_owned()];
+        assert!(macos_wine_process_matches(
+            &process(
+                Some(&real_game.to_string_lossy()),
+                Some(&real_prefix.to_string_lossy()),
+                None
+            ),
+            &targets,
+            &prefix.to_string_lossy()
+        ));
     }
 }

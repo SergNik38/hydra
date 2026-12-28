@@ -52,6 +52,7 @@ fn setup_lock() -> MutexGuard<'static, ()> {
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
+        .ok()
         .map(|duration| duration.as_millis() as u64)
         .filter(|value| *value > 0)
         .unwrap_or(1)
@@ -64,6 +65,23 @@ fn is_safe_component(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
+}
+
+/// v4 records the Wine loader as `.../bin/wine` or `.../bin/wine64`.
+fn binary_relative_path_is_supported(path: &Path) -> bool {
+    if !safe_relative_path(path) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name != "wine" && name != "wine64" {
+        return false;
+    }
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        == Some("bin")
 }
 
 /// Whether the binary named by `state.json` is an executable safely inside
@@ -86,7 +104,7 @@ pub fn resolve_installed_binary(managed_directory: &Path) -> Option<PathBuf> {
         return None;
     }
     let relative = Path::new(&state.binary_relative_path);
-    if !safe_relative_path(relative) {
+    if !binary_relative_path_is_supported(relative) {
         return None;
     }
     let candidate = version_directory.join(relative);
@@ -104,37 +122,83 @@ fn managed_directory_under(base: &Path) -> PathBuf {
     base.join(MANAGED_DIRECTORY_NAME)
 }
 
-fn candidate_managed_directories() -> Vec<PathBuf> {
-    let mut directories = Vec::new();
-    if let Some(base) = hydra_db::paths::native_user_data() {
-        directories.push(managed_directory_under(&base));
-    }
-    if let Some(base) = hydra_db::paths::electron_user_data() {
-        let electron = managed_directory_under(&base);
-        if !directories.contains(&electron) {
-            directories.push(electron);
-        }
-    }
-    directories
-}
-
 fn native_managed_directory() -> Option<PathBuf> {
     Some(managed_directory_under(
         &hydra_db::paths::native_user_data()?
     ))
 }
 
-fn find_installed_runtime() -> Option<(PathBuf, PathBuf)> {
-    for managed_directory in candidate_managed_directories() {
-        if let Some(binary) = resolve_installed_binary(&managed_directory) {
-            return Some((managed_directory, binary));
+/// The Electron app's runtime folder, when it is distinct from Hydra's own.
+/// It is only ever read: its state and caches must be left exactly as they
+/// were for the Electron app.
+fn legacy_managed_directories() -> Vec<PathBuf> {
+    let native = native_managed_directory();
+    hydra_db::paths::electron_user_data()
+        .map(|base| managed_directory_under(&base))
+        .filter(|directory| Some(directory) != native.as_ref())
+        .into_iter()
+        .collect()
+}
+
+fn native_installed_runtime() -> Option<(PathBuf, PathBuf)> {
+    let managed_directory = native_managed_directory()?;
+    resolve_installed_binary(&managed_directory).map(|binary| (managed_directory, binary))
+}
+
+fn runtime_has_dxvk(managed_directory: &Path) -> bool {
+    state::read_state(managed_directory).is_some_and(|state| {
+        find_installed_dxvk_directory(managed_directory, state.dxvk_version.as_deref()).is_some()
+    })
+}
+
+fn legacy_ready_runtime_in(managed_directory: &Path) -> Option<(PathBuf, PathBuf)> {
+    let binary = resolve_installed_binary(managed_directory)?;
+    runtime_has_dxvk(managed_directory).then(|| (managed_directory.to_path_buf(), binary))
+}
+
+/// Picks the runtime to use: Hydra's own complete install first, then a
+/// complete Electron install read-only, then Hydra's own incomplete install
+/// (whose DXVK is installed into Hydra's folder, never the Electron one).
+fn installed_runtime_from_directories(
+    native: Option<PathBuf>,
+    legacy: &[PathBuf],
+) -> Option<InstalledRuntime> {
+    let native_runtime = native.and_then(|managed_directory| {
+        resolve_installed_binary(&managed_directory).map(|binary| (managed_directory, binary))
+    });
+    if let Some((managed_directory, binary)) = &native_runtime
+        && runtime_has_dxvk(managed_directory)
+    {
+        return Some(InstalledRuntime {
+            managed_dir: managed_directory.clone(),
+            binary: binary.clone(),
+            legacy: false,
+        });
+    }
+    for managed_directory in legacy {
+        if let Some((managed_directory, binary)) = legacy_ready_runtime_in(managed_directory) {
+            return Some(InstalledRuntime {
+                managed_dir: managed_directory,
+                binary,
+                legacy: true,
+            });
         }
     }
-    None
+    native_runtime.map(|(managed_dir, binary)| InstalledRuntime {
+        managed_dir,
+        binary,
+        legacy: false,
+    })
+}
+
+fn find_installed_runtime() -> Option<(PathBuf, PathBuf)> {
+    installed_runtime_from_directories(native_managed_directory(), &legacy_managed_directories())
+        .map(|runtime| (runtime.managed_dir, runtime.binary))
 }
 
 /// The installed managed Wine binary for the pinned version, from Hydra's
-/// own data folder or the Electron app's, without downloading anything.
+/// own data folder or a complete Electron install, without downloading
+/// anything or changing either folder.
 pub fn installed_binary() -> Option<PathBuf> {
     find_installed_runtime().map(|(_, binary)| binary)
 }
@@ -161,31 +225,36 @@ fn rosetta_preflight() -> Result<(), String> {
     Ok(())
 }
 
-fn remove_other_directories(root: &Path, kept: &str) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && name != kept {
-            let _ = std::fs::remove_dir_all(entry.path());
+/// Ensures a directory we are about to write into is a real directory, not
+/// a symlink (which would redirect the write to someone else's files).
+fn ensure_real_directory(directory: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "Refusing the symlinked {label}: {}",
+            directory.display()
+        )),
+        Ok(metadata) if !metadata.is_dir() => Err(format!(
+            "The {label} is not a directory: {}",
+            directory.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(directory)
+                .map_err(|error| format!("Failed to create {}: {error}", directory.display()))?;
+            let metadata = std::fs::symlink_metadata(directory)
+                .map_err(|error| format!("Failed to inspect {}: {error}", directory.display()))?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(format!(
+                    "The {label} is not a real directory: {}",
+                    directory.display()
+                ));
+            }
+            Ok(())
         }
-    }
-}
-
-fn remove_other_wine_versions(managed_directory: &Path, kept_version: &str) {
-    let Ok(entries) = std::fs::read_dir(managed_directory) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && name != kept_version
-            && name != DXVK_DIRECTORY_NAME
-            && name != REDIST_DIRECTORY_NAME
-        {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
+        Err(error) => Err(format!(
+            "Failed to inspect {}: {error}",
+            directory.display()
+        )),
     }
 }
 
@@ -196,8 +265,7 @@ fn install_wine_runtime(managed_directory: &Path) -> Result<(), String> {
     if !is_safe_component(&version) {
         return Err("Wine runtime manifest has an unsafe version".into());
     }
-    std::fs::create_dir_all(managed_directory)
-        .map_err(|error| format!("Failed to create {}: {error}", managed_directory.display()))?;
+    ensure_real_directory(managed_directory, "Wine runtime folder")?;
     let archive_path = managed_directory.join(format!(
         ".{}.{}.download",
         artifact.file_name,
@@ -229,6 +297,7 @@ fn install_wine_runtime(managed_directory: &Path) -> Result<(), String> {
             dxvk_version: None,
             redist_version: None,
         };
+        ensure_real_directory(managed_directory, "Wine runtime folder")?;
         state::write_state(managed_directory, &state)?;
         Ok(())
     })();
@@ -264,12 +333,11 @@ fn ensure_dxvk_installed_inner(managed_directory: &Path) -> Result<PathBuf, Stri
     if let Some(installed) =
         find_installed_dxvk_directory(managed_directory, current.dxvk_version.as_deref())
     {
-        remove_other_directories(&managed_directory.join(DXVK_DIRECTORY_NAME), &version);
         return Ok(installed);
     }
+    ensure_real_directory(managed_directory, "Wine runtime folder")?;
     let dxvk_root = managed_directory.join(DXVK_DIRECTORY_NAME);
-    std::fs::create_dir_all(&dxvk_root)
-        .map_err(|error| format!("Failed to create {}: {error}", dxvk_root.display()))?;
+    ensure_real_directory(&dxvk_root, "DXVK folder")?;
     let archive_path = dxvk_root.join(format!(
         ".{}.{}.download",
         artifact.file_name,
@@ -277,6 +345,7 @@ fn ensure_dxvk_installed_inner(managed_directory: &Path) -> Result<PathBuf, Stri
     ));
     let stage = dxvk_root.join(format!(".extract-{}", Uuid::new_v4()));
     let version_directory = dxvk_root.join(&version);
+    ensure_real_directory(&version_directory, "DXVK version folder")?;
     let result = (|| -> Result<(), String> {
         download_verified(VerifiedDownload {
             url: &artifact.url,
@@ -296,13 +365,13 @@ fn ensure_dxvk_installed_inner(managed_directory: &Path) -> Result<PathBuf, Stri
         let mut updated = state::read_state(managed_directory)
             .ok_or_else(|| "DXVK cannot be installed before the Wine runtime".to_string())?;
         updated.dxvk_version = Some(version.clone());
+        ensure_real_directory(managed_directory, "Wine runtime folder")?;
         state::write_state(managed_directory, &updated)?;
         Ok(())
     })();
     let _ = std::fs::remove_file(&archive_path);
     let _ = std::fs::remove_dir_all(&stage);
     result?;
-    remove_other_directories(&dxvk_root, &version);
     Ok(version_directory)
 }
 
@@ -351,17 +420,13 @@ fn ensure_redist_installed_inner(managed_directory: &Path) -> Result<PathBuf, St
     if let Some(installed) =
         find_installed_redist_directory(managed_directory, current.redist_version.as_deref())
     {
-        remove_other_directories(
-            &managed_directory.join(REDIST_DIRECTORY_NAME),
-            &manifest.version,
-        );
         return Ok(installed);
     }
-    let version_directory = managed_directory
-        .join(REDIST_DIRECTORY_NAME)
-        .join(&manifest.version);
-    std::fs::create_dir_all(&version_directory)
-        .map_err(|error| format!("Failed to create {}: {error}", version_directory.display()))?;
+    ensure_real_directory(managed_directory, "Wine runtime folder")?;
+    let redist_root = managed_directory.join(REDIST_DIRECTORY_NAME);
+    ensure_real_directory(&redist_root, "Redistributable folder")?;
+    let version_directory = redist_root.join(&manifest.version);
+    ensure_real_directory(&version_directory, "Redistributable version folder")?;
     for installer in &manifest.installers {
         if is_installer_ready(&version_directory, installer) {
             continue;
@@ -390,41 +455,41 @@ fn ensure_redist_installed_inner(managed_directory: &Path) -> Result<PathBuf, St
         "Redistributables cannot be installed before the Wine runtime".to_string()
     })?;
     updated.redist_version = Some(manifest.version.clone());
+    ensure_real_directory(managed_directory, "Wine runtime folder")?;
     state::write_state(managed_directory, &updated)?;
-    remove_other_directories(
-        &managed_directory.join(REDIST_DIRECTORY_NAME),
-        &manifest.version,
-    );
     Ok(version_directory)
 }
 
 struct InstalledRuntime {
     managed_dir: PathBuf,
     binary: PathBuf,
+    legacy: bool,
 }
 
 fn ensure_installed_internal() -> Result<InstalledRuntime, String> {
     rosetta_preflight()?;
     let _guard = setup_lock();
-    if let Some((managed_dir, binary)) = find_installed_runtime() {
-        ensure_dxvk_installed_inner(&managed_dir)?;
-        remove_other_wine_versions(&managed_dir, &wine_runtime_manifest().version);
-        let binary = resolve_installed_binary(&managed_dir).unwrap_or(binary);
-        return Ok(InstalledRuntime {
-            managed_dir,
-            binary,
-        });
-    }
-    let managed_dir = native_managed_directory()
+    let native_directory = native_managed_directory()
         .ok_or_else(|| "Could not resolve Hydra's data folder".to_string())?;
-    install_wine_runtime(&managed_dir)?;
-    ensure_dxvk_installed_inner(&managed_dir)?;
-    remove_other_wine_versions(&managed_dir, &wine_runtime_manifest().version);
-    let binary = resolve_installed_binary(&managed_dir)
+    if let Some(mut runtime) = installed_runtime_from_directories(
+        Some(native_directory.clone()),
+        &legacy_managed_directories(),
+    ) {
+        if !runtime.legacy && !runtime_has_dxvk(&runtime.managed_dir) {
+            ensure_dxvk_installed_inner(&runtime.managed_dir)?;
+            runtime.binary = resolve_installed_binary(&runtime.managed_dir)
+                .ok_or_else(|| "Wine runtime is not installed".to_string())?;
+        }
+        return Ok(runtime);
+    }
+    install_wine_runtime(&native_directory)?;
+    ensure_dxvk_installed_inner(&native_directory)?;
+    let binary = resolve_installed_binary(&native_directory)
         .ok_or_else(|| "Wine runtime is not installed".to_string())?;
     Ok(InstalledRuntime {
-        managed_dir,
+        managed_dir: native_directory,
         binary,
+        legacy: false,
     })
 }
 
@@ -436,10 +501,15 @@ pub fn ensure_installed() -> Result<PathBuf, String> {
 
 fn ensure_redist_installed_internal() -> Result<PathBuf, String> {
     let _guard = setup_lock();
-    let Some((managed_dir, _)) = find_installed_runtime() else {
-        return Err("Redistributables cannot be installed before the Wine runtime".into());
-    };
+    let (managed_dir, _) = native_installed_runtime().ok_or_else(|| {
+        "Redistributables cannot be installed before the Wine runtime".to_string()
+    })?;
     ensure_redist_installed_inner(&managed_dir)
+}
+
+fn legacy_redist_directory(managed_directory: &Path) -> Option<PathBuf> {
+    let state = state::read_state(managed_directory)?;
+    find_installed_redist_directory(managed_directory, state.redist_version.as_deref())
 }
 
 /// Ensures the pinned Windows redistributable installers are downloaded and
@@ -468,8 +538,24 @@ pub fn prepare_prefix(prefix_path: &Path) -> Result<PathBuf, String> {
             &dxvk_manifest().version,
             &mut run,
         )?;
-        match ensure_redist_installed_internal() {
-            Ok(redist_dir) => {
+        // A prefix that already has the redistributable marker needs neither
+        // the cache rehashed nor any download, so it works offline as in v4.
+        if !prefix::is_prefix_redist_installed(prefix_path, &redist_manifest().version) {
+            let redist_dir = if runtime.legacy {
+                legacy_redist_directory(&runtime.managed_dir)
+            } else {
+                match ensure_redist_installed_internal() {
+                    Ok(redist_dir) => Some(redist_dir),
+                    Err(error) => {
+                        log::warn!(
+                            "Windows redistributables are unavailable for {}: {error}",
+                            prefix_path.display()
+                        );
+                        None
+                    }
+                }
+            };
+            if let Some(redist_dir) = redist_dir {
                 let result = prefix::ensure_prefix_redist_inner(
                     &runtime.binary,
                     prefix_path,
@@ -484,10 +570,9 @@ pub fn prepare_prefix(prefix_path: &Path) -> Result<PathBuf, String> {
                         prefix_path.display()
                     );
                 }
-            }
-            Err(error) => {
+            } else if runtime.legacy {
                 log::warn!(
-                    "Windows redistributables are unavailable for {}: {error}",
+                    "The reused Electron Wine runtime has no verified redistributables; skipping them for {}",
                     prefix_path.display()
                 );
             }
@@ -570,6 +655,8 @@ mod tests {
             ("traversal", "../escape"),
             ("absolute", "/bin/sh"),
             ("nested-traversal", "wine/../../escape"),
+            ("not-in-bin", "wine/wine64"),
+            ("not-a-wine-loader", "wine/bin/other"),
         ] {
             let folder = Folder::new(name);
             let managed = folder.0.join("managed");
@@ -624,12 +711,25 @@ mod tests {
                 write_executable(&dxvk_dir.join(architecture).join(dll), 0o644);
             }
         }
+        let unrelated = managed.join("unrelated-user-folder");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(unrelated.join("kept"), b"sentinel").unwrap();
+        let old_dxvk = managed.join("dxvk").join("old-version");
+        std::fs::create_dir_all(&old_dxvk).unwrap();
+        std::fs::write(old_dxvk.join("kept"), b"sentinel").unwrap();
+        let old_wine = managed.join("old-wine-version");
+        std::fs::create_dir_all(&old_wine).unwrap();
+        std::fs::write(old_wine.join("kept"), b"sentinel").unwrap();
         assert_eq!(
             find_installed_dxvk_directory(&managed, Some(manifest.version.as_str())),
             Some(dxvk_dir.clone())
         );
         // No download is attempted when the cached layout is valid.
         assert_eq!(ensure_dxvk_installed_inner(&managed).unwrap(), dxvk_dir);
+        // Reusing the cache never prunes unrelated folders or old versions.
+        assert_eq!(std::fs::read(unrelated.join("kept")).unwrap(), b"sentinel");
+        assert_eq!(std::fs::read(old_dxvk.join("kept")).unwrap(), b"sentinel");
+        assert_eq!(std::fs::read(old_wine.join("kept")).unwrap(), b"sentinel");
 
         std::fs::remove_file(dxvk_dir.join("x32/d3d10core.dll")).unwrap();
         assert_eq!(
@@ -677,6 +777,129 @@ mod tests {
         assert_eq!(
             managed_directory_under(Path::new("/tmp/data")),
             PathBuf::from("/tmp/data/wine-runtime")
+        );
+    }
+
+    fn write_dxvk_cache(managed: &Path, version: &str) -> PathBuf {
+        let dxvk_dir = managed.join("dxvk").join(version);
+        for architecture in ["x64", "x32"] {
+            for dll in ["d3d11.dll", "d3d10core.dll"] {
+                write_executable(&dxvk_dir.join(architecture).join(dll), 0o644);
+            }
+        }
+        dxvk_dir
+    }
+
+    #[test]
+    fn legacy_runtime_is_reused_read_only_only_when_wine_and_dxvk_are_ready() {
+        let folder = Folder::new("legacy-runtime");
+        let version = wine_runtime_manifest().version.clone();
+        let dxvk_version = dxvk_manifest().version.clone();
+        let legacy = folder.0.join("electron/wine-runtime");
+        write_executable(&legacy.join(&version).join("wine/bin/wine64"), 0o755);
+        write_runtime_state(
+            &legacy,
+            &version,
+            "wine/bin/wine64",
+            Some(dxvk_version.as_str()),
+        );
+        write_dxvk_cache(&legacy, &dxvk_version);
+
+        // Siblings that the old installer used to delete must survive.
+        let unrelated = legacy.join("unrelated-user-folder");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(unrelated.join("kept"), b"sentinel").unwrap();
+        let old_dxvk = legacy.join("dxvk/old-version");
+        std::fs::create_dir_all(&old_dxvk).unwrap();
+        std::fs::write(old_dxvk.join("kept"), b"sentinel").unwrap();
+        let old_wine = legacy.join("old-wine-version");
+        std::fs::create_dir_all(&old_wine).unwrap();
+        std::fs::write(old_wine.join("kept"), b"sentinel").unwrap();
+        let state_before = std::fs::read(legacy.join("state.json")).unwrap();
+
+        let runtime =
+            installed_runtime_from_directories(None, std::slice::from_ref(&legacy)).unwrap();
+        assert!(runtime.legacy);
+        assert_eq!(runtime.managed_dir, legacy);
+        assert_eq!(
+            runtime.binary,
+            legacy.join(&version).join("wine/bin/wine64")
+        );
+        // The Electron state and caches are byte-for-byte untouched.
+        assert_eq!(
+            std::fs::read(legacy.join("state.json")).unwrap(),
+            state_before
+        );
+        assert_eq!(std::fs::read(unrelated.join("kept")).unwrap(), b"sentinel");
+        assert_eq!(std::fs::read(old_dxvk.join("kept")).unwrap(), b"sentinel");
+        assert_eq!(std::fs::read(old_wine.join("kept")).unwrap(), b"sentinel");
+
+        // Wine without the pinned DXVK layout is not reused.
+        let incomplete = folder.0.join("electron-incomplete/wine-runtime");
+        write_executable(&incomplete.join(&version).join("wine/bin/wine64"), 0o755);
+        write_runtime_state(
+            &incomplete,
+            &version,
+            "wine/bin/wine64",
+            Some(dxvk_version.as_str()),
+        );
+        let incomplete_state = std::fs::read(incomplete.join("state.json")).unwrap();
+        assert!(
+            installed_runtime_from_directories(None, std::slice::from_ref(&incomplete)).is_none()
+        );
+        assert_eq!(
+            std::fs::read(incomplete.join("state.json")).unwrap(),
+            incomplete_state
+        );
+    }
+
+    #[test]
+    fn symlinked_managed_root_is_refused_for_writes() {
+        let folder = Folder::new("managed-root-symlink");
+        let target = folder.0.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("kept"), b"sentinel").unwrap();
+        let managed = folder.0.join("managed");
+        std::os::unix::fs::symlink(&target, &managed).unwrap();
+
+        let error = install_wine_runtime(&managed).unwrap_err();
+        assert!(error.contains("symlinked Wine runtime folder"), "{error}");
+        assert_eq!(std::fs::read(target.join("kept")).unwrap(), b"sentinel");
+        assert!(!target.join("state.json").exists());
+    }
+
+    #[test]
+    fn symlinked_dxvk_and_redist_folders_are_refused_for_writes() {
+        let folder = Folder::new("subfolder-symlink");
+        let managed = folder.0.join("managed");
+        let version = wine_runtime_manifest().version.clone();
+        write_executable(&managed.join(&version).join("wine/bin/wine64"), 0o755);
+        write_runtime_state(&managed, &version, "wine/bin/wine64", None);
+
+        let dxvk_target = folder.0.join("dxvk-target");
+        std::fs::create_dir_all(&dxvk_target).unwrap();
+        std::fs::write(dxvk_target.join("kept"), b"sentinel").unwrap();
+        std::os::unix::fs::symlink(&dxvk_target, managed.join("dxvk")).unwrap();
+        let error = ensure_dxvk_installed_inner(&managed).unwrap_err();
+        assert!(error.contains("symlinked DXVK folder"), "{error}");
+        assert_eq!(
+            std::fs::read(dxvk_target.join("kept")).unwrap(),
+            b"sentinel"
+        );
+        assert!(!dxvk_target.join("state.json").exists());
+
+        let redist_target = folder.0.join("redist-target");
+        std::fs::create_dir_all(&redist_target).unwrap();
+        std::fs::write(redist_target.join("kept"), b"sentinel").unwrap();
+        std::os::unix::fs::symlink(&redist_target, managed.join("redist")).unwrap();
+        let error = ensure_redist_installed_inner(&managed).unwrap_err();
+        assert!(
+            error.contains("symlinked Redistributable folder"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(redist_target.join("kept")).unwrap(),
+            b"sentinel"
         );
     }
 }

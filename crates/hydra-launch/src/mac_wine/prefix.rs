@@ -155,7 +155,76 @@ fn is_directory(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
-fn copy_dlls(source_directory: &Path, target_directory: &Path) -> Result<(), String> {
+/// Walks the destination under the prefix, refusing any symlinked or
+/// non-directory ancestor (or destination). Missing directories are created
+/// one at a time only after their parent has been checked, so a link can
+/// never redirect the DLL copy outside the prefix.
+fn ensure_real_destination_directory(
+    prefix_root: &Path,
+    target_directory: &Path,
+) -> Result<(), String> {
+    let root_real = prefix_root
+        .canonicalize()
+        .map_err(|error| format!("Failed to resolve the Wine prefix: {error}"))?;
+    let relative = target_directory.strip_prefix(prefix_root).map_err(|_| {
+        format!(
+            "Destination {} is outside the Wine prefix",
+            target_directory.display()
+        )
+    })?;
+    let mut components = relative.components();
+    let first = components.next();
+    if !matches!(first, Some(std::path::Component::Normal(_)))
+        || components.any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(format!(
+            "Destination {} is not under the Wine prefix",
+            target_directory.display()
+        ));
+    }
+    let mut current = prefix_root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing a symlinked Wine prefix directory: {}",
+                    current.display()
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "Wine prefix destination is not a directory: {}",
+                    current.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .map_err(|error| format!("Failed to create {}: {error}", current.display()))?;
+            }
+            Err(error) => {
+                return Err(format!("Failed to inspect {}: {error}", current.display()));
+            }
+        }
+    }
+    let target_real = target_directory
+        .canonicalize()
+        .map_err(|error| format!("Failed to resolve {}: {error}", target_directory.display()))?;
+    if !target_real.starts_with(&root_real) {
+        return Err(format!(
+            "Refusing a Wine prefix destination outside the prefix: {}",
+            target_directory.display()
+        ));
+    }
+    Ok(())
+}
+
+fn copy_dlls(
+    source_directory: &Path,
+    target_directory: &Path,
+    prefix_root: &Path,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(source_directory)
         .map_err(|_| format!("DXVK directory is missing: {}", source_directory.display()))?;
     let mut dlls: Vec<PathBuf> = entries
@@ -177,13 +246,15 @@ fn copy_dlls(source_directory: &Path, target_directory: &Path) -> Result<(), Str
         ));
     }
     dlls.sort();
-    std::fs::create_dir_all(target_directory).map_err(|error| error.to_string())?;
+    ensure_real_destination_directory(prefix_root, target_directory)?;
     for source in dlls {
         let Some(name) = source.file_name() else {
             continue;
         };
         let target = target_directory.join(name);
-        std::fs::copy(&source, &target)
+        let bytes = std::fs::read(&source)
+            .map_err(|error| format!("Failed to copy {}: {error}", source.display()))?;
+        write_atomic(&target, &bytes)
             .map_err(|error| format!("Failed to copy {}: {error}", source.display()))?;
     }
     Ok(())
@@ -208,10 +279,11 @@ pub(crate) fn ensure_prefix_dxvk_inner(
     copy_dlls(
         &dxvk_dir.join("x64"),
         &prefix_path.join("drive_c").join("windows").join("system32"),
+        prefix_path,
     )?;
     let syswow64 = prefix_path.join("drive_c").join("windows").join("syswow64");
     if is_directory(&syswow64) {
-        copy_dlls(&dxvk_dir.join("x32"), &syswow64)?;
+        copy_dlls(&dxvk_dir.join("x32"), &syswow64, prefix_path)?;
     }
     for dll in DLL_OVERRIDES {
         let spec = CommandSpec {
@@ -378,6 +450,7 @@ mod tests {
     use super::*;
     use crate::mac_wine::archive::sha256_bytes;
     use crate::mac_wine::manifest::WineRedistInstaller;
+    use std::cell::Cell;
 
     struct Folder(PathBuf);
 
@@ -410,9 +483,9 @@ mod tests {
         let prefix = folder.0.join("prefix");
         let wine = PathBuf::from("/managed/wine/bin/wine64");
 
-        let mut calls = 0;
+        let calls = Cell::new(0);
         let mut run = |spec: &CommandSpec| -> Result<i32, String> {
-            calls += 1;
+            calls.set(calls.get() + 1);
             assert_eq!(spec.program, wine);
             assert_eq!(spec.args, ["wineboot", "--init"]);
             assert_eq!(
@@ -430,10 +503,10 @@ mod tests {
             Ok(0)
         };
         ensure_wine_prefix_inner(&wine, &prefix, &mut run).unwrap();
-        assert_eq!(calls, 1);
+        assert_eq!(calls.get(), 1);
 
         ensure_wine_prefix_inner(&wine, &prefix, &mut run).unwrap();
-        assert_eq!(calls, 1);
+        assert_eq!(calls.get(), 1);
 
         let failing = folder.0.join("failing");
         let mut run = |_spec: &CommandSpec| -> Result<i32, String> { Ok(1) };
@@ -683,5 +756,85 @@ mod tests {
             Some("first.exe failed with exit code 1")
         );
         assert!(!failing.join(REDIST_MARKER_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn matching_redist_marker_skips_verification_and_execution() {
+        let folder = Folder::new("redist-marker");
+        let prefix = folder.0.join("prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let wine = PathBuf::from("/managed/wine/bin/wine64");
+        let version = "v-test";
+        write_file(&prefix.join(REDIST_MARKER_FILE_NAME), version.as_bytes());
+        let installers = vec![redist_installer(
+            "missing.exe",
+            b"never downloaded",
+            &["/ai"],
+        )];
+        let redist = folder.0.join("missing-redist");
+        let calls = Cell::new(0);
+        let mut run = |_spec: &CommandSpec| -> Result<i32, String> {
+            calls.set(calls.get() + 1);
+            Ok(0)
+        };
+        let result =
+            ensure_prefix_redist_inner(&wine, &prefix, &redist, version, &installers, &mut run);
+        assert_eq!(
+            result,
+            PrefixRedistResult {
+                installed: false,
+                error: None
+            }
+        );
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn dxvk_copy_replaces_a_destination_symlink_without_touching_its_target() {
+        let folder = Folder::new("dxvk-symlink-target");
+        let dxvk = folder.0.join("dxvk");
+        create_dxvk(&dxvk);
+        let prefix = folder.0.join("prefix");
+        create_prefix(&prefix, true);
+        let outside = folder.0.join("outside.dll");
+        write_file(&outside, b"outside sentinel");
+        let target = prefix.join("drive_c/windows/system32/d3d11.dll");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        let wine = PathBuf::from("/managed/wine/bin/wine64");
+        let version = "1.10.3-20230507-repack";
+        let mut run = |_spec: &CommandSpec| -> Result<i32, String> { Ok(0) };
+
+        ensure_prefix_dxvk_inner(&wine, &prefix, &dxvk, version, &mut run).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside sentinel");
+        let metadata = std::fs::symlink_metadata(&target).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"fixture");
+    }
+
+    #[test]
+    fn dxvk_copy_refuses_a_symlinked_destination_parent() {
+        let folder = Folder::new("dxvk-symlink-parent");
+        let dxvk = folder.0.join("dxvk");
+        create_dxvk(&dxvk);
+        let prefix = folder.0.join("prefix");
+        create_prefix(&prefix, false);
+        let system32 = prefix.join("drive_c/windows/system32");
+        std::fs::remove_dir(&system32).unwrap();
+        let outside = folder.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &system32).unwrap();
+        let wine = PathBuf::from("/managed/wine/bin/wine64");
+        let version = "1.10.3-20230507-repack";
+        let mut calls = 0;
+        let mut run = |_spec: &CommandSpec| -> Result<i32, String> {
+            calls += 1;
+            Ok(0)
+        };
+
+        let error = ensure_prefix_dxvk_inner(&wine, &prefix, &dxvk, version, &mut run).unwrap_err();
+        assert!(error.contains("symlinked Wine prefix directory"), "{error}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        assert_eq!(calls, 0);
+        assert!(!prefix.join(DXVK_MARKER_FILE_NAME).exists());
     }
 }
