@@ -21,7 +21,7 @@
 
 This is an unofficial community macOS port of [Hydra Launcher](https://github.com/hydralauncher/hydra). It is now based on the upstream **Hydra 5** rewrite: Hydra 5 replaces the Electron app with a native Rust + GPUI application while keeping the same account and data. On the Mac, the port adds what is needed to run Windows games — no manual Wine, CrossOver or bottle setup.
 
-The full Hydra experience is still here: catalogue, library, downloads, achievements, cloud saves, Big Picture, Classics, social features and more. The sections below cover what is different on macOS.
+Most of the Hydra experience is still here: catalogue, library, downloads, achievements, cloud saves, Big Picture, Classics, social features and more. The sections below cover what is different on macOS and what is still being ported.
 
 ## Features
 
@@ -74,16 +74,22 @@ Hydra 5 keeps its data in a folder of its own, next to the Electron app's:
 
 On first launch, Hydra copies the v4 Electron app's database and local storage from `~/Library/Application Support/hydralauncher/` into the native folder. The import runs once and does not write to the v4 database, so your v4 data remains available. If the old folder already contains a compatible managed Wine runtime or a game's prefix, Hydra reuses it in place, so those games and their saves stay where they are.
 
+Only the database and local storage are imported. Sessions kept by Electron's embedded web views (for example Steam sign-in) and secrets encrypted through the old Keychain integration (for example RetroAchievements emulator credentials) are not migrated; sign in again if Hydra asks you to.
+
 ## Status and known limitations
 
 | Area | Status |
 |---|---|
-| Intel (x86_64) | ✅ Buildable and tested on Intel (development host) |
-| Apple Silicon (arm64) | ✅ Buildable for arm64; the native bridge cross-builds for arm64. Needs Rosetta 2 for Windows games. Not tested on Apple Silicon hardware yet |
+| Intel (x86_64) | ✅ Builds and runs on Intel (development host) |
+| Apple Silicon (arm64) | ⚠️ Target is supported by the code and build scripts but has not been verified on Apple Silicon hardware. Needs Rosetta 2 for Windows games |
 | Windows games via Wine | ✅ Managed Wine Staging 11.18, per-game prefixes, DXVK and Visual C++/OpenAL redistributables |
 | Windows installers | ✅ `setup.exe` runs through the managed Wine, with the installed game found afterwards |
 | Launch, Stop and playtime | ✅ Windows games and native `.app` games |
 | Cloud saves in Wine prefixes | ✅ |
+| v4 data migration | ⚠️ Database, local storage, Wine runtime and prefixes carry over. Steam web sessions and encrypted emulator credentials do not; sign in again if prompted |
+| Profile page | ⚠️ Native GPUI Profile layout. Upstream's embedded web-profile layout is disabled on macOS |
+| Screenshots, custom notification cards, overlay | ❌ Screen capture/hotkey, custom in-app achievement cards and click actions on notifications are not ported yet; the in-game overlay is Windows/Linux only |
+| Distribution | ⚠️ The zip is not self-contained yet: FFmpeg and dav1d from Homebrew are required on the Mac that runs it |
 | Windows compatibility | ⚠️ Depends on the game. Games with kernel-level anti-cheat do not work. |
 | Epic Games Store | ⚠️ Unbundled and untested on macOS. Sign-in and import require a macOS Legendary build that the packaging does not fetch; managed Epic installs and launches are not supported on macOS. |
 | In-game overlay | ❌ Not available on macOS; the overlay is implemented for Windows and Linux only. |
