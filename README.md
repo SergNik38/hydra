@@ -1,95 +1,156 @@
 <div align="center">
 
-[<img src="resources/icon.png" width="144"/>](https://hydralauncher.gg)
+<img src="./resources/icon.png" width="128" alt="Hydra Launcher icon"/>
 
-  <h1 align="center">Hydra Launcher</h1>
+<h1>Hydra Launcher for macOS</h1>
 
-  <p align="center">
-    <strong>Hydra Launcher is a gaming platform created to be the single tool that you need in order to manage your gaming library, from PC games to the classics.</strong>
-  </p>
+<p><strong>Your Hydra library on the Mac — now a native Rust + GPUI app, with Windows games handled by a managed Wine runtime.</strong></p>
 
-[![build](https://img.shields.io/github/actions/workflow/status/hydralauncher/hydra/build.yml?branch=main)](https://github.com/hydralauncher/hydra/actions/workflows/build.yml)
-[![release](https://img.shields.io/github/v/release/hydralauncher/hydra)](https://github.com/hydralauncher/hydra/releases)
+[![Latest release](https://img.shields.io/github/v/release/SergNik38/hydra?label=release)](https://github.com/SergNik38/hydra/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/SergNik38/hydra/total)](https://github.com/SergNik38/hydra/releases)
+[![macOS](https://img.shields.io/badge/macOS-13%2B%20%7C%20Intel%20%7C%20Apple%20Silicon-black?logo=apple)](https://github.com/SergNik38/hydra/releases/latest)
+[![License: Apache 2.0 + Commons Clause](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-blue)](./LICENSE)
 
-![Hydra Launcher Home Page](docs/screenshot.png)
+**[⬇️ Download the latest macOS build from Releases](https://github.com/SergNik38/hydra/releases/latest)**
+
+![Hydra Launcher](./docs/screenshot.png)
 
 </div>
 
-## Download
+## About
 
-Get Hydra for Windows and Linux at [hydralauncher.gg](https://hydralauncher.gg). There are no official macOS builds for now.
+This is an unofficial community macOS port of [Hydra Launcher](https://github.com/hydralauncher/hydra). It is now based on the upstream **Hydra 5** rewrite: Hydra 5 replaces the Electron app with a native Rust + GPUI application while keeping the same account and data. On the Mac, the port adds what is needed to run Windows games — no manual Wine, CrossOver or bottle setup.
+
+The full Hydra experience is still here: catalogue, library, downloads, achievements, cloud saves, Big Picture, Classics, social features and more. The sections below cover what is different on macOS.
 
 ## Features
 
-### Library
+- **Windows games on macOS** — Hydra downloads and manages its own Wine runtime (Wine Staging 11.18 from [Gcenx](https://github.com/Gcenx/macOS_Wine_builds)), creates a separate Wine prefix for every game, and installs DXVK plus the Visual C++ and OpenAL redistributables in it.
+- **Launch, playtime and Stop** — Windows games run through the managed runtime and native `.app` games run directly. Hydra tracks playtime, and the Stop button closes the game and its Wine processes.
+- **Windows installers** — `setup.exe` installers run through the same Wine, and Hydra finds the installed game when the installer finishes.
+- **Native Mac games** — launch `.app` bundles from your library and track them like any other game.
+- **Cloud saves inside Wine prefixes** — save files of Windows games are found where Wine keeps them, so cloud saves work for Wine-hosted games too.
+- **Finder shortcuts** — create a desktop `.app` shortcut for a game, with its icon; clicking it opens the game through Hydra.
+- **Seamless v4 migration** — the first launch imports the v4 Electron app's database and local storage without touching the v4 database (see [Data and migration](#data-and-migration)).
+- **Manual updates** — the packaged macOS app is built with the upstream update feed off, so new builds come from this fork's Releases page instead of an in-app updater.
+- **The rest of Hydra** — catalogue, library, downloads (including torrents through the native libtorrent bridge), achievements, Big Picture, Classics, social features, profiles and custom themes.
 
-- Add games you own, or any executable as a custom game, and organize them with collections, favorites and pins
-- Import your Steam library, playtime and achievements by connecting your Steam account
-- Link your Epic Games account to import, install and launch your Epic library
-- Scan your drives for games that are already installed
-- Track playtime for everything you launch through Hydra
-- Customize covers, heroes, logos and icons, or pick artwork from SteamGridDB
-- Create desktop and Steam shortcuts for any game
+## Installation
 
-### Catalogue
+1. Download the latest macOS build from [Releases](https://github.com/SergNik38/hydra/releases/latest).
+2. Open the package and drag **Hydra** to **Applications**.
+3. The app is ad-hoc signed and not notarized, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 
-- Navigate through a rich catalogue with a powerful suggestion algorithm
-- Discover new games that you haven't played before
-- Read and write reviews, unlocked once you have played a game for a while
-- See ProtonDB ratings on Linux before you install
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Hydra.app
+   ```
 
-### Downloads
+The first Windows game starts a one-time download of the Wine runtime and its components (see [Requirements](#requirements)).
 
-- Built-in download manager with a queue, pause and resume, seeding control and automatic extraction
-- Debrid service support for faster downloads
+Releases are published from this fork. The Releases page can still list older v4 Electron builds; check that you are downloading the Hydra 5 app. If no v5 build is published yet, use [Building from source](#building-from-source).
 
-### Hydra Classics
+## Requirements
 
-- Point Hydra at your ROM folders and get a matched library with covers, metadata and one-click play
-- Works with DuckStation, PCSX2, RPCS3, shadPS4, PPSSPP, Dolphin and RetroArch, and can find or install them for you
-- Recomps: install community recompiled classics that run natively on PC, then point Hydra to your ROM and play
+- macOS 13 Ventura or later, on an Intel or Apple Silicon Mac.
+- On Apple Silicon, Rosetta 2 for Windows games (the Wine runtime is x86_64):
 
-### Achievements
+  ```bash
+  softwareupdate --install-rosetta --agree-to-license
+  ```
 
-- Unlock achievements with in-game notifications and a custom unlock sound
-- Steam and Epic achievements merged into a single list per game
-- RetroAchievements integration for classic games, plus trophy tracking in RPCS3 and shadPS4
+- An internet connection. The first Windows game downloads the Wine runtime and components: about 215 MiB in total (Wine Staging 11.18 is ~184 MiB, DXVK ~2.7 MiB, Visual C++/OpenAL redistributables ~28.5 MiB). An existing v4 managed runtime is reused when its version matches.
+- For local builds: Xcode Command Line Tools, Rust 1.85 or newer, Homebrew `ffmpeg` and `pkg-config`, and CMake 3.24+ for the torrent bridge. See [Building from source](#building-from-source).
 
-### Hydra Cloud
+## Data and migration
 
-- Save your game progress in the cloud, with automatic sync and conflict resolution
-- Cloud saves for emulator games, memory cards included
-- Save your achievements on the cloud, then show and compare them with other users
-- Souvenirs: a screenshot saved at the moment an achievement unlocks
-- Animated profile pictures and banners
+Hydra 5 keeps its data in a folder of its own, next to the Electron app's:
 
-### Social
+- **Hydra 5 data:** `~/Library/Application Support/hydralauncher-native/`
+- **Wine runtime:** `~/Library/Application Support/hydralauncher-native/wine-runtime/` (Wine, DXVK and the redistributable installers live here)
+- **Wine prefixes:** `~/Library/Application Support/hydralauncher-native/wine-prefixes/<objectId>/` by default. You can choose another default folder in **Settings → Compatibility**; each game can also use its own prefix.
+- **Logs:** `~/Library/Application Support/hydralauncher-native/logs/`
 
-- Have a nice profile that shows what you are playing to your friends, with visibility controls
-- Add friends by friend code and chat with them without leaving the launcher
-- Capture screenshots with a hotkey or your gamepad, then share them on your profile
-- Climb the leaderboards for playtime, achievements, sessions and more
+On first launch, Hydra copies the v4 Electron app's database and local storage from `~/Library/Application Support/hydralauncher/` into the native folder. The import runs once and does not write to the v4 database, so your v4 data remains available. If the old folder already contains a compatible managed Wine runtime or a game's prefix, Hydra reuses it in place, so those games and their saves stay where they are.
 
-### Everything else
+## Status and known limitations
 
-- Big Picture mode for controller-first play on the TV or a handheld
-- Decky Loader plugin for Steam Deck
-- Run Windows games on Linux through Proton and UMU, with per-game Proton versions, Wine prefixes, Winetricks, GameMode and MangoHud
-- [Custom themes](https://hydralauncher.gg/docs/custom-themes) with a built-in editor and a theme store
-- Available in more than 30 languages
+| Area | Status |
+|---|---|
+| Intel (x86_64) | ✅ Buildable and tested on Intel (development host) |
+| Apple Silicon (arm64) | ✅ Buildable for arm64; the native bridge cross-builds for arm64. Needs Rosetta 2 for Windows games. Not tested on Apple Silicon hardware yet |
+| Windows games via Wine | ✅ Managed Wine Staging 11.18, per-game prefixes, DXVK and Visual C++/OpenAL redistributables |
+| Windows installers | ✅ `setup.exe` runs through the managed Wine, with the installed game found afterwards |
+| Launch, Stop and playtime | ✅ Windows games and native `.app` games |
+| Cloud saves in Wine prefixes | ✅ |
+| Windows compatibility | ⚠️ Depends on the game. Games with kernel-level anti-cheat do not work. |
+| Epic Games Store | ⚠️ Unbundled and untested on macOS. Sign-in and import require a macOS Legendary build that the packaging does not fetch; managed Epic installs and launches are not supported on macOS. |
+| In-game overlay | ❌ Not available on macOS; the overlay is implemented for Windows and Linux only. |
+| Code signing / notarization | ❌ Ad-hoc signed only; not notarized. See [Installation](#installation). |
+| Automatic updates | ❌ Manual only. The packaged app has the upstream update feed off and never installs updates itself. |
 
-## Build from source and contributing
+Game compatibility depends on Wine: many Windows games run, but games with kernel-level anti-cheat do not. Reports of what works are very welcome.
 
-Please refer to our documentation: [hydralauncher.gg/docs](https://hydralauncher.gg/docs/building-from-source)
+## FAQ
 
-Hydra doesn't accept outside pull requests. Issues are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+**Is this the official Hydra app?**
+No. It is an unofficial community fork focused on macOS, maintained in [SergNik38/hydra](https://github.com/SergNik38/hydra). The original project is [hydralauncher/hydra](https://github.com/hydralauncher/hydra).
 
-## Contributors
+**Do I need to install Wine, CrossOver or Whisky?**
+No. Hydra downloads and manages its own Wine runtime and prefixes. You only need Rosetta 2 on Apple Silicon.
 
-<a href="https://github.com/hydralauncher/hydra/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=hydralauncher/hydra" />
-</a>
+**Where does Hydra keep my data, Wine and game prefixes?**
+In `~/Library/Application Support/hydralauncher-native/`; see [Data and migration](#data-and-migration). The v4 database is imported once and left in place.
+
+**Why does macOS say the app can't be checked for malware?**
+The app is ad-hoc signed, not signed with an Apple Developer ID or notarized. Open it once with **Open Anyway**, or remove the quarantine flag with the `xattr` command in [Installation](#installation).
+
+**How do I update?**
+Download the new build from Releases and replace `/Applications/Hydra.app`. Packaged macOS builds have no automatic updater.
+
+## Building from source
+
+These instructions build the Hydra 5 app; the old Electron build instructions do not apply.
+
+Requirements:
+
+- Xcode Command Line Tools: `xcode-select --install`
+- Rust 1.85 or newer (edition 2024), installed with [rustup](https://rustup.rs)
+- Homebrew packages: `brew install ffmpeg pkg-config cmake`
+- Git, curl, tar, unzip and zip for the torrent bridge's first vcpkg build
+
+```bash
+git clone https://github.com/SergNik38/hydra.git
+cd hydra
+bash packaging/macos/build-bridge.sh --arch "$(uname -m)"
+cp .env.example .env    # fill in the API/auth settings you need; never commit .env
+cargo run -p hydra-gpui
+```
+
+The bridge script downloads vcpkg and its dependency sources on the first run. Its default output, `crates/hydra-torrent/bridge/build/macos-<arch>/stage/lib`, is found automatically. It supports `--arch arm64|x86_64|all` and `--out DIR`; with a custom output, set `HYDRA_TORRENT_LIB_DIR=<out>/lib` when building the app.
+
+`.env` is read at compile time; rebuild after changing it.
+
+To build an app bundle:
+
+```bash
+packaging/macos/package.sh --debug    # debug profile -> dist/Hydra.app
+packaging/macos/package.sh            # release profile -> dist/Hydra.app
+```
+
+`packaging/macos/package.sh` is the release packaging path; run it without `--debug` for a release-profile bundle. It builds for the host architecture only, copies the torrent bridge, 7-Zip and license notices into the app, and ad-hoc signs it. It refuses to overwrite an existing `dist/Hydra.app`. A macOS Legendary is bundled only if you provide a matching local `legendary/darwin/<arch>/legendary`; otherwise Epic is unavailable. The `--debug` bundle still links the Homebrew FFmpeg and dav1d on your machine and is a local development build.
+
+## Contributing
+
+Issues and pull requests are welcome, especially Windows game compatibility reports. When reporting a game problem, please include the game, your macOS version, your Mac's chip, the Hydra version and the log from `~/Library/Application Support/hydralauncher-native/logs/`.
+
+## Credits
+
+Hydra Launcher is created by [Los Broxas](https://github.com/hydralauncher) and the [Hydra contributors](https://github.com/hydralauncher/hydra/graphs/contributors); the upstream project is [hydralauncher/hydra](https://github.com/hydralauncher/hydra). This macOS port is maintained in [SergNik38/hydra](https://github.com/SergNik38/hydra).
+
+The managed Wine runtime is based on [Gcenx's macOS Wine builds](https://github.com/Gcenx/macOS_Wine_builds), and the DXVK package on [Gcenx's DXVK-macOS](https://github.com/Gcenx/DXVK-macOS). Thanks to Gcenx for making macOS Wine viable.
 
 ## License
 
-Hydra is licensed under the [Apache License 2.0 with the Commons Clause](LICENSE): you may use, change and share Hydra, but you may not sell it. Versions published before this license change stay under the MIT License. Some bundled components keep their own licenses; [NOTICE](NOTICE) lists them.
+Hydra 5 is licensed under the [Apache License 2.0 with the Commons Clause](LICENSE): you may use, modify and share it, but you may not sell it. Upstream versions published before the license change remain under the MIT License. This fork follows the same license.
+
+Some bundled components keep their own licenses. [NOTICE](NOTICE) lists them, and the app bundle carries the license texts in `Contents/Resources/licenses/`.
