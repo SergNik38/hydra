@@ -130,6 +130,10 @@ gpui_ce_windows = { git = "https://github.com/hydralauncher/gpui-ce", rev = "ad3
 # Hydra's patched gpui_ce_render (see third_party/gpui-ce-apple). Upstream's
 # crates.io 0.3.0 was written against the unpatched renderer.
 gpui_ce_apple = { path = "third_party/gpui-ce-apple" }
+# The macOS platform crate, vendored so its platform-state locking can be fixed
+# (a lock was held across user callbacks that re-enter the platform and
+# deadlock on window open). See third_party/gpui-ce-macos.
+gpui_ce_macos = { path = "third_party/gpui-ce-macos" }
 # The Linux renderer, for the mask / transform groups and Chromium's grayscale text
 # (HYDRA-PATCHES.md, "gpui_ce_wgpu 0.3.0").
 gpui_ce_wgpu = { git = "https://github.com/hydralauncher/gpui-ce", rev = "ad3de11554f418c18ab2f26968f8392df8a65107" }
