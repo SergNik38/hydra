@@ -638,8 +638,12 @@ impl Watcher {
             return true;
         };
         let title = str_field(game, "title").unwrap_or_default();
+        let macos = cfg!(target_os = "macos");
         let mut saved = true;
         for executable in executables::for_game(shop, object_id).unwrap_or_default() {
+            if !matches_process_name(&executable, macos) {
+                continue;
+            }
             let lower = executable.exe.to_lowercase();
             let without_extension = lower.strip_suffix(".exe").unwrap_or(&lower).to_string();
             let Some(paths) = map
@@ -934,6 +938,14 @@ impl Watcher {
     }
 }
 
+/// Whether a known executable's name can be matched against process names
+/// on this host. macOS runs Windows games through Wine, which is not named
+/// after their files, so a Windows name there could only match a native
+/// process with the same stem by coincidence.
+fn matches_process_name(executable: &executables::Known, macos: bool) -> bool {
+    !(macos && executable.exe.to_lowercase().ends_with(".exe"))
+}
+
 /// What a playtime upload tells the app's windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Synced {
@@ -1136,6 +1148,25 @@ pub fn track_playtime_in(
         library_actions::with_hydra_claim(&key, task)
     } else {
         task()
+    }
+}
+
+#[cfg(test)]
+mod process_name_tests {
+    use super::*;
+
+    #[test]
+    fn macos_skips_windows_executable_names_when_matching_processes() {
+        let windows = executables::Known::new("Folder/Game.exe");
+        let native = executables::Known::new("Native.app/Contents/MacOS/Native");
+        assert!(!matches_process_name(&windows, true));
+        assert!(matches_process_name(&native, true));
+    }
+
+    #[test]
+    fn other_platforms_keep_matching_windows_executable_names() {
+        let windows = executables::Known::new("Folder/Game.exe");
+        assert!(matches_process_name(&windows, false));
     }
 }
 
