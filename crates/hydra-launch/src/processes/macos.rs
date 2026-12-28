@@ -424,6 +424,17 @@ pub(crate) fn expand_executable(executable_path: &str) -> Vec<String> {
     binaries
 }
 
+/// The native executable paths a close candidate stands for: a plain binary
+/// stays as it is and a `.app` bundle expands to its `Contents/MacOS`
+/// binaries. Windows executables are never native candidates.
+pub(crate) fn native_candidates(candidates: &[String]) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|candidate| !is_windows_executable(candidate))
+        .flat_map(|candidate| expand_executable(candidate))
+        .collect()
+}
+
 /// A native macOS game matches a process by full executable path (a `.app`
 /// bundle is expanded to its inner binary first).
 pub(crate) fn match_native(
