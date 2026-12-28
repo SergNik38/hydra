@@ -110,8 +110,8 @@ pub(crate) fn comparable_name(value: &str) -> Option<String> {
 }
 
 /// The `executables` of one game: Windows keeps the Windows names, Linux has
-/// the Linux and Windows (Wine) ones, macOS has the native and Windows
-/// (Wine) ones, other platforms none.
+/// the Linux and Windows (Wine) ones, macOS has the macOS and Windows (Wine)
+/// ones, other platforms none.
 fn known_from_api(executables: &Value) -> Vec<Known> {
     let systems: &[&str] = if cfg!(windows) {
         &["windows"]
@@ -768,37 +768,76 @@ pub fn bind(db: &Db, key: &str, executable: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_keeps_native_and_windows_executable_names() {
-        let executables = json!({
-            "windows": [{ "exe": "game.exe", "folder": "Game" }],
-            "linux": [{ "exe": "game-linux" }],
-            "darwin": [{ "exe": "game" }],
-        });
+    fn names(known: &[Known]) -> Vec<&str> {
+        known.iter().map(|known| known.name.as_str()).collect()
+    }
 
-        let known = known_from_api(&executables);
-        let names: Vec<&str> = known.iter().map(|known| known.exe.as_str()).collect();
-        assert_eq!(names, ["game", "game.exe"]);
+    fn names_from_api() -> Value {
+        json!({
+            "windows": [{"exe": "Folder/Game.exe", "folder": "Game Folder"}],
+            "linux": [{"exe": "Game/game.sh"}],
+            "darwin": [{"exe": "Native.app/Contents/MacOS/Native"}],
+        })
+    }
+
+    fn catalogue() -> Value {
+        json!({
+            "10": [
+                {"name": "Folder/Game.exe", "os": "win32"},
+                {"name": "Game/game.sh", "os": "linux"},
+                {"name": "Native.app/Contents/MacOS/Native", "os": "darwin"},
+            ],
+            "20": [{"name": "Tool/tool.sh", "os": "linux"}],
+        })
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_catalogue_keeps_darwin_and_windows_entries() {
-        let response = json!({
-            "10": [
-                { "name": ">folder/game.exe", "os": "win32" },
-                { "name": "folder/game-linux", "os": "linux" },
-                { "name": "NativeGame.app/Contents/MacOS/game", "os": "darwin" },
-            ],
-        });
+    fn macos_known_from_api_keeps_darwin_and_windows_names() {
+        let known = known_from_api(&names_from_api());
+        assert_eq!(
+            names(&known),
+            vec!["native.app/contents/macos/native", "folder/game.exe"]
+        );
+        assert!(known[1].shared);
+        assert_eq!(known[1].folder.as_deref(), Some("Game Folder"));
+    }
 
-        let catalogue = normalize_catalog(&response);
-        let names: Vec<&str> = catalogue["10"]
-            .iter()
-            .map(|known| known.exe.as_str())
-            .collect();
-        assert_eq!(names, ["game.exe", "game"]);
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_normalize_catalog_keeps_darwin_and_win32_entries() {
+        let catalogue = normalize_catalog(&catalogue());
+        assert_eq!(
+            names(&catalogue["10"]),
+            vec!["folder/game.exe", "native.app/contents/macos/native"]
+        );
+        assert!(catalogue["20"].is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_known_from_api_and_catalogue_keep_linux_and_windows_names() {
+        let known = known_from_api(&names_from_api());
+        assert_eq!(names(&known), vec!["game/game.sh", "folder/game.exe"]);
+
+        let catalogue = normalize_catalog(&catalogue());
+        assert_eq!(
+            names(&catalogue["10"]),
+            vec!["folder/game.exe", "game/game.sh"]
+        );
+        assert!(catalogue["20"].is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_known_from_api_and_catalogue_keep_only_windows_names() {
+        let known = known_from_api(&names_from_api());
+        assert_eq!(names(&known), vec!["folder\\game.exe"]);
+
+        let catalogue = normalize_catalog(&catalogue());
+        assert_eq!(names(&catalogue["10"]), vec!["folder\\game.exe"]);
+        assert!(catalogue["20"].is_empty());
     }
 }
