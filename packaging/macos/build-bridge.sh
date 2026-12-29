@@ -185,6 +185,10 @@ fi
 [ -n "$cmake_bin" ] && [ -x "$cmake_bin" ] || die "CMake was not found; install cmake or set CMAKE"
 ctest_bin="${CTEST:-$(dirname "$cmake_bin")/ctest}"
 deployment_target="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+# vcpkg ports run their own CMake builds and otherwise use the host SDK's
+# default deployment target. Export it so the statically linked libtorrent,
+# OpenSSL and other bridge dependencies also target $deployment_target.
+export MACOSX_DEPLOYMENT_TARGET="$deployment_target"
 
 build_arch() {
   build_arch_value="$1"
@@ -316,8 +320,12 @@ PY
   if ! lipo -archs "$library" | tr ' ' '\n' | grep -qx "$build_arch_value"; then
     die "$library does not contain architecture $build_arch_value"
   fi
+  bridge_minos="$(vtool -show-build "$library" 2>/dev/null | awk '$1 == "minos" { print $2; exit }')"
+  if [ "$bridge_minos" != "$deployment_target" ]; then
+    die "$library targets macOS ${bridge_minos:-unknown}, expected $deployment_target"
+  fi
 
-  printf 'Built %s (%s)\n' "$library" "$build_arch_value"
+  printf 'Built %s (%s, macOS %s)\n' "$library" "$build_arch_value" "$deployment_target"
   printf 'Use it with: HYDRA_TORRENT_LIB_DIR=%s\n' "$out_dir/lib"
 }
 
