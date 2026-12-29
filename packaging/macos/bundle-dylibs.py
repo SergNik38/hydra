@@ -21,8 +21,9 @@ non-system dependency they (or the app itself) reference.
 
 Check mode only reads the app.  It exits non-zero when a non-system
 dependency cannot be resolved inside the bundle, when an @rpath can resolve
-somewhere outside the bundle, or when the main executable or a bundled dylib
-has a non-system LC_RPATH pointing outside the bundle.
+somewhere outside the bundle, when the main executable or a bundled dylib
+has a non-system LC_RPATH pointing outside the bundle, or when a Mach-O in the
+app does not contain every architecture of the main executable.
 """
 
 from __future__ import annotations
@@ -102,6 +103,19 @@ def is_macho(path):
             return handle.read(4) in MACHO_MAGICS
     except OSError:
         return False
+
+
+def macho_archs(path):
+    """Return the architecture names lipo reports for a Mach-O file."""
+    archs = run(["lipo", "-archs", path]).split()
+    if not archs:
+        raise BundleError(f"lipo -archs returned no architectures for {path}")
+    return archs
+
+
+def missing_archs(required, available):
+    """Architectures required by the app that a file does not contain."""
+    return [arch for arch in required if arch not in available]
 
 
 def path_within(path, root):
@@ -207,6 +221,9 @@ class App:
             raise BundleError(f"main executable escapes the app bundle: {self.main}")
         if not os.path.isfile(self.main):
             raise BundleError(f"missing main executable: {self.main}")
+        if not is_macho(self.main):
+            raise BundleError(f"main executable is not a Mach-O file: {self.main}")
+        self.main_archs = macho_archs(self.main)
 
         self.executable_dir = os.path.dirname(self.main)
         self.frameworks = os.path.join(self.root, "Contents", "Frameworks")
@@ -326,6 +343,14 @@ class Planner:
             raise BundleError(f"library is not a regular file: {path}")
         if not is_macho(real):
             raise BundleError(f"library is not a Mach-O file: {real}")
+        archs = macho_archs(real)
+        missing = missing_archs(self.app.main_archs, archs)
+        if missing:
+            raise BundleError(
+                f"{origin} does not contain the main executable's architecture(s) "
+                f"{', '.join(missing)}: {real} (has {', '.join(archs)}; main "
+                f"executable {self.app.main} is {', '.join(self.app.main_archs)})"
+            )
         if self.app.contains(real):
             raise BundleError(
                 f"refusing to bundle a file from the app itself ({origin}): {real}"
@@ -635,6 +660,15 @@ def verify_app(app):
     machos = find_machos(app)
     if app.main not in machos:
         raise BundleError(f"main executable was not found as a Mach-O: {app.main}")
+    for path in machos:
+        archs = macho_archs(path)
+        missing = missing_archs(app.main_archs, archs)
+        if missing:
+            raise BundleError(
+                f"{path} does not contain the main executable's architecture(s) "
+                f"{', '.join(missing)} (has {', '.join(archs)}; main executable "
+                f"{app.main} is {', '.join(app.main_archs)})"
+            )
     for path in machos:
         for ref in macho_dependencies(path):
             if is_system_path(ref):

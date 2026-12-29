@@ -1,35 +1,69 @@
 #!/usr/bin/env bash
-# Build a self-contained Hydra.app and a Hydra-<version>-<arch>.zip for the
-# host architecture in dist/. Usage:
-#   packaging/macos/package.sh [--debug] [--media-prefix DIR]
+# Build a self-contained Hydra.app and a Hydra-<version>-<arch>.zip in dist/
+# for a target architecture. Usage:
+#   packaging/macos/package.sh [--arch arm64|x86_64] [--debug] [--media-prefix DIR]
+#
+# --arch defaults to the host architecture. A host-architecture build keeps
+# the native flow (cargo runs without --target). A different target is a cross
+# build: it uses the <target>-apple-darwin Rust target and
+# CARGO_TARGET_DIR/<triple>/<profile> for cargo output. Cross builds default
+# MACOSX_DEPLOYMENT_TARGET to 13.0, set PKG_CONFIG_ALLOW_CROSS=1, and provide
+# target-specific clang CC/CXX/AR/RANLIB environment for C dependencies.
 #
 # HYDRA_TORRENT_LIB_DIR defaults to
-# crates/hydra-torrent/bridge/build/macos-<arch>/stage/lib and must contain
-# libhydra_torrent_bridge.dylib; cargo's build script copies it into the profile
-# beside hydra. A local Legendary is bundled when
-# legendary/darwin/<arch>/legendary (or $HYDRA_LEGENDARY_DIR/legendary) exists
-# and matches the pinned SHA-256 in the Legendary manifest. Nothing is
-# downloaded.
+# crates/hydra-torrent/bridge/build/macos-<target-arch>/stage/lib and must
+# contain libhydra_torrent_bridge.dylib; cargo's build script copies it into
+# the profile beside hydra. Build it for a cross target with
+# `bash packaging/macos/build-bridge.sh --arch <target-arch>`. A local Legendary
+# is bundled when legendary/darwin/<legendary-arch>/legendary
+# (or $HYDRA_LEGENDARY_DIR/legendary) exists and matches the pinned SHA-256 in
+# the Legendary manifest. Nothing is downloaded.
 #
 # FFmpeg and dav1d come from the private media prefix, not from Homebrew. Its
 # location is, in order: --media-prefix DIR, HYDRA_MEDIA_PREFIX, or
-# $HOME/.cache/hydra/media-macos-<arch>. Build it first with
-# `bash tools/package/build-media-deps-macos.sh`. package.sh prepends the
-# prefix's lib/pkgconfig to PKG_CONFIG_PATH, verifies that pkg-config resolves
-# every FFmpeg/dav1d package inside the prefix, forces their sys crates to
-# re-run their pkg-config probes, and bundles every non-system dylib into
-# Contents/Frameworks with bundle-dylibs.py. After signing, it verifies that
-# every non-system dependency of every Mach-O in the app resolves inside the
-# bundle. The resulting app has no runtime dependency on Homebrew dylibs.
+# $HOME/.cache/hydra/media-macos-<target-arch>. Build it first with
+# `bash tools/package/build-media-deps-macos.sh` (add --arch <target-arch>
+# when cross-compiling). package.sh prepends the prefix's lib/pkgconfig to
+# PKG_CONFIG_PATH, verifies that pkg-config resolves every FFmpeg/dav1d package
+# inside the prefix, forces their sys crates to re-run their pkg-config probes,
+# and bundles every non-system dylib into Contents/Frameworks with
+# bundle-dylibs.py. After signing, it verifies that every non-system dependency
+# of every Mach-O in the app resolves inside the bundle. The app binary and
+# every bundled dylib must also contain the target architecture. The resulting
+# app has no runtime dependency on Homebrew dylibs.
 set -euo pipefail
 
 die() { echo "package.sh: $*" >&2; exit 1; }
 
+usage() {
+  cat <<EOF
+usage: $0 [--arch arm64|x86_64] [--debug] [--media-prefix DIR]
+
+  --arch ARCH         target architecture (default: host architecture)
+  --debug             build and package the debug profile
+  --media-prefix DIR  FFmpeg/dav1d prefix (default: HYDRA_MEDIA_PREFIX or
+                      \$HOME/.cache/hydra/media-macos-<arch>)
+EOF
+}
+
 DEBUG=0
+ARCH=""
+ARCH_SET=0
 MEDIA_PREFIX_CLI=""
 MEDIA_PREFIX_CLI_SET=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --arch)
+      [ "$#" -ge 2 ] || die "--arch requires an architecture argument (arm64 or x86_64)"
+      ARCH=$2
+      ARCH_SET=1
+      shift 2
+      ;;
+    --arch=*)
+      ARCH=${1#--arch=}
+      ARCH_SET=1
+      shift
+      ;;
     --debug)
       DEBUG=1
       shift
@@ -46,14 +80,24 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "usage: $0 [--debug] [--media-prefix DIR]"
+      usage
       exit 0
       ;;
     *)
-      die "unknown argument: $1 (usage: $0 [--debug] [--media-prefix DIR])"
+      die "unknown argument: $1 (usage: $0 [--arch arm64|x86_64] [--debug] [--media-prefix DIR])"
       ;;
   esac
 done
+
+case "$ARCH" in
+  "") ;;
+  arm64|aarch64) ARCH=arm64 ;;
+  x86_64|amd64) ARCH=x86_64 ;;
+  *) die "unsupported architecture: $ARCH (use arm64 or x86_64)" ;;
+esac
+if [ "$ARCH_SET" = 1 ] && [ -z "$ARCH" ]; then
+  die "the --arch value must not be empty (use arm64 or x86_64)"
+fi
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 OUT_BASE="$REPO/dist"
@@ -68,10 +112,51 @@ fi
 
 HOST_ARCH=$(uname -m)
 case "$HOST_ARCH" in
-  arm64|aarch64) LEGENDARY_ARCH=arm64; ARTIFACT_ARCH=arm64 ;;
-  x86_64) LEGENDARY_ARCH=x64; ARTIFACT_ARCH=x64 ;;
+  arm64|aarch64) HOST_ARCH=arm64 ;;
+  x86_64|amd64) HOST_ARCH=x86_64 ;;
   *) die "unsupported host architecture: $HOST_ARCH" ;;
 esac
+TARGET_ARCH=${ARCH:-$HOST_ARCH}
+CROSS=0
+if [ "$TARGET_ARCH" != "$HOST_ARCH" ]; then
+  CROSS=1
+fi
+case "$TARGET_ARCH" in
+  arm64)
+    CARGO_TARGET_TRIPLE=aarch64-apple-darwin
+    LEGENDARY_ARCH=arm64
+    ARTIFACT_ARCH=arm64
+    ;;
+  x86_64)
+    CARGO_TARGET_TRIPLE=x86_64-apple-darwin
+    LEGENDARY_ARCH=x64
+    ARTIFACT_ARCH=x64
+    ;;
+  *) die "unsupported target architecture: $TARGET_ARCH (use arm64 or x86_64)" ;;
+esac
+if [ "$CROSS" = 1 ]; then
+  MEDIA_BUILD_COMMAND="bash tools/package/build-media-deps-macos.sh --arch $TARGET_ARCH"
+  BRIDGE_BUILD_COMMAND="bash packaging/macos/build-bridge.sh --arch $TARGET_ARCH"
+else
+  MEDIA_BUILD_COMMAND="bash tools/package/build-media-deps-macos.sh"
+  BRIDGE_BUILD_COMMAND="bash packaging/macos/build-bridge.sh"
+fi
+
+command -v lipo >/dev/null 2>&1 \
+  || die "lipo is required to verify the target architecture of Mach-O files"
+check_target_arch() {
+  local file=$1 label=$2 archs
+  if ! archs=$(lipo -archs "$file" 2>&1); then
+    die "cannot determine the architectures of $label: $file
+  lipo -archs: $archs"
+  fi
+  archs=$(printf '%s\n' "$archs" | tr '\n' ' ')
+  archs=${archs% }
+  case " $archs " in
+    *" $TARGET_ARCH "*) ;;
+    *) die "$label is not built for $TARGET_ARCH: $file (lipo -archs: $archs)" ;;
+  esac
+}
 
 # Resolve the private FFmpeg/dav1d prefix before doing any expensive work.
 if [ "$MEDIA_PREFIX_CLI_SET" = 1 ]; then
@@ -80,7 +165,7 @@ elif [ -n "${HYDRA_MEDIA_PREFIX:-}" ]; then
   MEDIA_PREFIX=$HYDRA_MEDIA_PREFIX
 else
   [ -n "${HOME:-}" ] || die "HOME is not set; pass --media-prefix DIR"
-  MEDIA_PREFIX="$HOME/.cache/hydra/media-macos-$HOST_ARCH"
+  MEDIA_PREFIX="$HOME/.cache/hydra/media-macos-$TARGET_ARCH"
 fi
 [ -n "$MEDIA_PREFIX" ] || die "the media prefix must not be empty"
 case "$MEDIA_PREFIX" in
@@ -93,8 +178,8 @@ done
 [ "$MEDIA_PREFIX" != "/" ] || die "refusing the filesystem root as the media prefix"
 if [ ! -d "$MEDIA_PREFIX" ]; then
   die "media prefix not found: $MEDIA_PREFIX
-  build it first with: bash tools/package/build-media-deps-macos.sh
-  (for another location: bash tools/package/build-media-deps-macos.sh --prefix DIR)"
+  build it first with: $MEDIA_BUILD_COMMAND
+  (for another location: $MEDIA_BUILD_COMMAND --prefix DIR)"
 fi
 MEDIA_PREFIX=$(cd "$MEDIA_PREFIX" && pwd -P)
 MEDIA_LIB_DIR="$MEDIA_PREFIX/lib"
@@ -104,15 +189,18 @@ MEDIA_LIBRARY_FILES=(libavcodec libavformat libavutil libavfilter libavdevice li
 MEDIA_LICENSES=(FFmpeg-LGPL-2.1.txt FFmpeg-NOTICE.txt dav1d-COPYING.txt)
 for package in "${MEDIA_PACKAGES[@]}"; do
   [ -f "$MEDIA_PC_DIR/$package.pc" ] \
-    || die "incomplete media prefix: missing $MEDIA_PC_DIR/$package.pc (run bash tools/package/build-media-deps-macos.sh first)"
+    || die "incomplete media prefix: missing $MEDIA_PC_DIR/$package.pc (run $MEDIA_BUILD_COMMAND first)"
 done
 for lib in "${MEDIA_LIBRARY_FILES[@]}"; do
   [ -e "$MEDIA_LIB_DIR/$lib.dylib" ] \
-    || die "incomplete media prefix: missing $MEDIA_LIB_DIR/$lib.dylib (run bash tools/package/build-media-deps-macos.sh first)"
+    || die "incomplete media prefix: missing $MEDIA_LIB_DIR/$lib.dylib (run $MEDIA_BUILD_COMMAND first)"
 done
 for license in "${MEDIA_LICENSES[@]}"; do
   [ -f "$MEDIA_PREFIX/licenses/$license" ] \
-    || die "incomplete media prefix: missing $MEDIA_PREFIX/licenses/$license (run bash tools/package/build-media-deps-macos.sh first)"
+    || die "incomplete media prefix: missing $MEDIA_PREFIX/licenses/$license (run $MEDIA_BUILD_COMMAND first)"
+done
+for lib in "${MEDIA_LIBRARY_FILES[@]}"; do
+  check_target_arch "$MEDIA_LIB_DIR/$lib.dylib" "media library $lib.dylib"
 done
 
 export PKG_CONFIG_PATH="$MEDIA_PC_DIR${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
@@ -146,13 +234,39 @@ if [ -L "$ZIP_OUT" ] || [ -e "$ZIP_OUT" ]; then
   die "refusing to overwrite existing $ZIP_OUT; move it aside first"
 fi
 
-BRIDGE_DIR="${HYDRA_TORRENT_LIB_DIR:-$REPO/crates/hydra-torrent/bridge/build/macos-$HOST_ARCH/stage/lib}"
+BRIDGE_DIR="${HYDRA_TORRENT_LIB_DIR:-$REPO/crates/hydra-torrent/bridge/build/macos-$TARGET_ARCH/stage/lib}"
 [ -d "$BRIDGE_DIR" ] \
-  || die "missing torrent bridge directory: $BRIDGE_DIR (set HYDRA_TORRENT_LIB_DIR)"
+  || die "missing torrent bridge directory: $BRIDGE_DIR (build it with: $BRIDGE_BUILD_COMMAND, or set HYDRA_TORRENT_LIB_DIR)"
 HYDRA_TORRENT_LIB_DIR=$(cd "$BRIDGE_DIR" && pwd)
 [ -f "$HYDRA_TORRENT_LIB_DIR/libhydra_torrent_bridge.dylib" ] \
-  || die "missing $HYDRA_TORRENT_LIB_DIR/libhydra_torrent_bridge.dylib"
+  || die "missing $HYDRA_TORRENT_LIB_DIR/libhydra_torrent_bridge.dylib (build the bridge with: $BRIDGE_BUILD_COMMAND, or set HYDRA_TORRENT_LIB_DIR)"
+check_target_arch "$HYDRA_TORRENT_LIB_DIR/libhydra_torrent_bridge.dylib" "torrent bridge"
 export HYDRA_TORRENT_LIB_DIR
+
+if [ "$CROSS" = 1 ]; then
+  # pkg-config's Rust wrapper refuses to use the host pkg-config for a
+  # different target unless this is set; the media prefix's .pc files point at
+  # the target libraries, so cross-compilation is intentional here.
+  export PKG_CONFIG_ALLOW_CROSS=1
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+  case "$TARGET_ARCH" in
+    arm64)
+      export CC_aarch64_apple_darwin="${CC_aarch64_apple_darwin:-clang}"
+      export CXX_aarch64_apple_darwin="${CXX_aarch64_apple_darwin:-clang++}"
+      export AR_aarch64_apple_darwin="${AR_aarch64_apple_darwin:-ar}"
+      export RANLIB_aarch64_apple_darwin="${RANLIB_aarch64_apple_darwin:-ranlib}"
+      export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="${CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER:-clang}"
+      ;;
+    x86_64)
+      export CC_x86_64_apple_darwin="${CC_x86_64_apple_darwin:-clang}"
+      export CXX_x86_64_apple_darwin="${CXX_x86_64_apple_darwin:-clang++}"
+      export AR_x86_64_apple_darwin="${AR_x86_64_apple_darwin:-ar}"
+      export RANLIB_x86_64_apple_darwin="${RANLIB_x86_64_apple_darwin:-ranlib}"
+      export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="${CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER:-clang}"
+      ;;
+  esac
+  echo "Cross-compiling for $TARGET_ARCH ($CARGO_TARGET_TRIPLE) from $HOST_ARCH"
+fi
 
 TARGET="${CARGO_TARGET_DIR:-$REPO/target}"
 mkdir -p "$TARGET"
@@ -166,17 +280,25 @@ else
   BUILD_ARGS+=(--release)
 fi
 PROFILE_DIR="$TARGET/$PROFILE"
+if [ "$CROSS" = 1 ]; then
+  BUILD_ARGS+=(--target "$CARGO_TARGET_TRIPLE")
+  PROFILE_DIR="$TARGET/$CARGO_TARGET_TRIPLE/$PROFILE"
+fi
 
 # ffmpeg-sys-next and dav1d-sys embed pkg-config results in their build-script
 # output. Cargo may keep that output across a PKG_CONFIG_PATH change, so drop
 # just these packages first: a target cache built against Homebrew must not
 # leak into this build.
 echo "Refreshing FFmpeg/dav1d pkg-config probes..."
+CLEAN_ARGS=(-p ffmpeg-sys-next -p dav1d-sys)
+if [ "$CROSS" = 1 ]; then
+  CLEAN_ARGS+=(--target "$CARGO_TARGET_TRIPLE")
+fi
 (
   cd "$REPO"
-  cargo clean -p ffmpeg-sys-next -p dav1d-sys
+  cargo clean "${CLEAN_ARGS[@]}"
 )
-echo "Building hydra ($PROFILE) for $HOST_ARCH..."
+echo "Building hydra ($PROFILE) for $TARGET_ARCH..."
 (
   cd "$REPO"
   HYDRA_UPDATE_RELEASES_FEED=off cargo build "${BUILD_ARGS[@]}"
@@ -190,6 +312,8 @@ for file in "$HYDRA" "$BRIDGE" \
   [ -f "$file" ] || die "missing $file"
 done
 [ -x "$HYDRA" ] || die "not executable: $HYDRA"
+check_target_arch "$HYDRA" "app binary"
+check_target_arch "$BRIDGE" "torrent bridge"
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/hydra-macos.XXXXXX")
 touch "$STAGE/.hydra-stage"
@@ -268,6 +392,11 @@ for stem in "${MEDIA_LIBRARY_FILES[@]}"; do
   [ -n "$(find "$FRAMEWORKS" -maxdepth 1 -type f -name "$stem*.dylib" -print -quit)" ] \
     || die "bundled app is missing $stem*.dylib in $FRAMEWORKS"
 done
+check_target_arch "$MACOS/hydra" "app binary"
+check_target_arch "$MACOS/libhydra_torrent_bridge.dylib" "torrent bridge"
+while IFS= read -r -d '' dylib; do
+  check_target_arch "$dylib" "bundled dylib"
+done < <(find "$FRAMEWORKS" -type f -name '*.dylib' -print0)
 for file in "$MACOS/hydra" "$MACOS/7zz" "$MACOS/libhydra_torrent_bridge.dylib"; do
   [ -x "$file" ] || die "not executable: $file"
 done
