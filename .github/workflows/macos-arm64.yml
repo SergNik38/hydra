@@ -49,6 +49,20 @@ jobs:
       - name: Build torrent bridge
         run: bash packaging/macos/build-bridge.sh --arch arm64
 
+      # The bridge is self-contained (only system libraries); the vcpkg
+      # checkout and installed packages are not needed after it is built.
+      - name: Free vcpkg build caches
+        run: |
+          set -euo pipefail
+          df -h .
+          for dir in "$HOME/.cache/hydra/v-"* "$HOME/.cache/hydra/i-"*; do
+            [ -e "$dir" ] || continue
+            echo "removing $dir"
+            rm -rf "$dir"
+          done
+          rm -rf crates/hydra-torrent/bridge/build/macos-arm64/cmake
+          df -h .
+
       - name: Build LGPL media dependencies
         run: bash tools/package/build-media-deps-macos.sh
 
