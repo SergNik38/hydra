@@ -38,7 +38,7 @@ Most of the Hydra experience is still here: catalogue, library, downloads, achie
 
 ## Installation
 
-1. Download the latest macOS v5 build from [Releases](https://github.com/SergNik38/hydra/releases/latest). Current v5 builds are `Hydra-<version>-<arch>.zip`.
+1. Download the latest macOS v5 build from [Releases](https://github.com/SergNik38/hydra/releases/latest). Current v5 builds are `Hydra-<version>-<arch>.zip` (`arm64` for Apple Silicon, `x64` for Intel).
 2. Unzip the download and drag **Hydra** to **Applications**.
 3. The app is ad-hoc signed and not notarized, so macOS blocks the first launch. Open **System Settings → Privacy & Security** and click **Open Anyway**, or remove the quarantine flag:
 
@@ -54,8 +54,8 @@ Releases are published from this fork. The Releases page can still list older v4
 
 ## Requirements
 
-- macOS 13 Ventura or later. The current v5 release is x86_64: it runs natively on Intel and under Rosetta 2 on Apple Silicon.
-- On Apple Silicon, Rosetta 2 is required for the x86_64 app and its Windows game runtime:
+- macOS 13 Ventura or later. Native builds are available for Intel (x86_64) and Apple Silicon (arm64).
+- On Apple Silicon, Rosetta 2 is required for Windows games: the managed Wine runtime is x86_64. The arm64 Hydra app itself runs natively.
 
   ```bash
   softwareupdate --install-rosetta --agree-to-license
@@ -82,7 +82,7 @@ Only the database and local storage are imported. Sessions kept by Electron's em
 | Area | Status |
 |---|---|
 | Intel (x86_64) | ✅ Builds and runs on Intel (development host) |
-| Apple Silicon (arm64) | ⚠️ The current v5 release is x86_64 and runs under Rosetta 2; a native arm64 build is not yet released or tested |
+| Apple Silicon (arm64) | ✅ Native arm64 build; Windows games still run through the x86_64 Wine runtime under Rosetta 2 |
 | Windows games via Wine | ✅ Managed Wine Staging 11.18, per-game prefixes, DXVK and Visual C++/OpenAL redistributables |
 | Windows installers | ✅ `setup.exe` runs through the managed Wine, with the installed game found afterwards |
 | Launch, Stop and playtime | ✅ Windows games and native `.app` games |
@@ -91,7 +91,7 @@ Only the database and local storage are imported. Sessions kept by Electron's em
 | v4 data migration | ⚠️ Database, local storage, Wine runtime and prefixes carry over. Steam web sessions and encrypted emulator credentials do not; sign in again if prompted |
 | Profile page | ⚠️ Native GPUI Profile layout. Upstream's embedded web-profile layout is disabled on macOS |
 | Screenshots, custom notification cards | ❌ Screen capture/hotkey, custom in-app achievement cards and click actions on notifications are not ported yet |
-| Distribution | ✅ Self-contained x64 zip: FFmpeg 8.1.2 (LGPL 2.1+) and dav1d 1.5.3 are bundled; ad-hoc signed |
+| Distribution | ✅ Self-contained x64 and arm64 zips: FFmpeg 8.1.2 (LGPL 2.1+) and dav1d 1.5.3 are bundled; ad-hoc signed |
 | Windows compatibility | ⚠️ Depends on the game. Games with kernel-level anti-cheat do not work. |
 | Epic Games Store | ⚠️ Unbundled and untested on macOS. Sign-in and import require a macOS Legendary build that the packaging does not fetch; managed Epic installs and launches are not supported on macOS. |
 | In-game overlay | ❌ Not available on macOS; the overlay is implemented for Windows and Linux only. |
@@ -106,7 +106,7 @@ Game compatibility depends on Wine: many Windows games run, but games with kerne
 No. It is an unofficial community fork focused on macOS, maintained in [SergNik38/hydra](https://github.com/SergNik38/hydra). The original project is [hydralauncher/hydra](https://github.com/hydralauncher/hydra).
 
 **Do I need to install Wine, CrossOver or Whisky?**
-No. Hydra downloads and manages its own Wine runtime and prefixes. You only need Rosetta 2 on Apple Silicon.
+No. Hydra downloads and manages its own Wine runtime and prefixes. On Apple Silicon, Rosetta 2 is needed for that x86_64 Wine runtime; the Hydra app itself is native arm64.
 
 **Do I need Homebrew?**
 No. The release package bundles its FFmpeg and dav1d libraries. Homebrew is only needed when building Hydra from source.
@@ -147,20 +147,25 @@ For a self-contained release package, build the pinned LGPL FFmpeg and dav1d lib
 
 ```bash
 bash tools/package/build-media-deps-macos.sh
+# cross-compile the arm64 prefix on an Intel Mac:
+# bash tools/package/build-media-deps-macos.sh --arch arm64
 ```
 
-This downloads and builds FFmpeg 8.1.2 and dav1d 1.5.3 into `~/.cache/hydra/media-macos-<arch>` with a macOS 13.0 deployment target. Use `--prefix DIR` or `HYDRA_MEDIA_PREFIX` for another location.
+This downloads and builds FFmpeg 8.1.2 and dav1d 1.5.3 into `~/.cache/hydra/media-macos-<target-arch>` with a macOS 13.0 deployment target. The default target is the host architecture; `--arch arm64` cross-compiles. Use `--prefix DIR` or `HYDRA_MEDIA_PREFIX` for another location.
 
 To build an app bundle:
 
 ```bash
 packaging/macos/package.sh --debug    # debug profile -> dist/Hydra.app and zip
 packaging/macos/package.sh            # release profile -> dist/Hydra.app and zip
+packaging/macos/package.sh --arch arm64  # cross-compile an arm64 release on an Intel Mac
 ```
+
+Cross-compiling arm64 on an Intel Mac requires the Rust target (`rustup target add aarch64-apple-darwin`), an arm64 media prefix and an arm64 bridge (`bash packaging/macos/build-bridge.sh --arch arm64`). For a native build on an Apple Silicon Mac, run the same commands without `--arch`.
 
 `package.sh` uses the media prefix above; pass `--media-prefix DIR` to point at another one. If the prefix is missing, it fails and asks you to run `build-media-deps-macos.sh` first.
 
-`packaging/macos/package.sh` is the release packaging path; run it without `--debug` for a release-profile bundle. It builds for the host architecture only and produces `dist/Hydra.app` plus `dist/Hydra-<version>-<arch>.zip`, where `<arch>` is `x64` on Intel and `arm64` on Apple Silicon. The zip is made with `ditto -c -k --keepParent` and contains `Hydra.app` with its signature, symlinks and extended attributes. The script refuses to overwrite an existing app or zip. It copies the torrent bridge, 7-Zip and license notices into the app and ad-hoc signs it. A macOS Legendary is bundled only if you provide a matching local `legendary/darwin/<arch>/legendary`; otherwise Epic is unavailable.
+`packaging/macos/package.sh` is the release packaging path; run it without `--debug` for a release-profile bundle. It builds for the host architecture by default; pass `--arch arm64|x86_64` to select the target (an arm64 target on an Intel Mac is cross-compiled) and produces `dist/Hydra.app` plus `dist/Hydra-<version>-<arch>.zip`. The script verifies that the app and every bundled dylib contain the target architecture. The zip is made with `ditto -c -k --keepParent` and contains `Hydra.app` with its signature, symlinks and extended attributes. The script refuses to overwrite an existing app or zip. It copies the torrent bridge, 7-Zip and license notices into the app and ad-hoc signs it. A macOS Legendary is bundled only if you provide a matching local `legendary/darwin/<arch>/legendary`; otherwise Epic is unavailable.
 
 The packaged app is self-contained: `package.sh` links against the media prefix, copies its FFmpeg and dav1d dylibs into `Contents/Frameworks`, rewrites their run paths, and copies the LGPL/BSD license texts into the bundle. It then verifies that every non-system dylib resolves inside `Hydra.app`, so the app does not use Homebrew libraries at runtime. `cargo run` and `tools/bundle.sh` are development helpers and may still load the system/Homebrew libraries; they are not release packages.
 

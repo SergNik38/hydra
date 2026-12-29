@@ -27,9 +27,10 @@ locale files.
   - macOS: for development builds, `brew install ffmpeg pkg-config`; for a
     self-contained release, `brew install pkg-config nasm meson ninja` and
     run `tools/package/build-media-deps-macos.sh`, which builds LGPL FFmpeg
-    8.1.2 and dav1d 1.5.3 into a private prefix. Xcode Command Line Tools
-    and CMake 3.24+ (or let the bridge script fetch CMake through vcpkg) are
-    needed for the native torrent bridge.
+    8.1.2 and dav1d 1.5.3 into a private prefix. The script targets the host
+    architecture by default; pass `--arch arm64` to cross-build on an Intel
+    Mac. Xcode Command Line Tools and CMake 3.24+ (or let the bridge script
+    fetch CMake through vcpkg) are needed for the native torrent bridge.
 - The API URLs and analytics settings at build time: copy [`.env.example`](../.env.example) to `.env`
   (gitignored) and fill it in, or set the variables in the environment.
   hydra-core, hydra-gpui and hydra-update read them when they compile, so
@@ -71,13 +72,17 @@ Build the torrent bridge from its sources; the script pins dependencies with
 ```sh
 bash packaging/macos/build-bridge.sh --arch "$(uname -m)"
 cargo build -p hydra-gpui             # target/debug/hydra
+# or cross-build the arm64 bridge on an Intel Mac:
+# bash packaging/macos/build-bridge.sh --arch arm64
 ```
 
 The default output is `crates/hydra-torrent/bridge/build/macos-<arch>/stage/lib`,
 which `hydra-torrent`'s build script finds automatically. For a custom `--out`,
 set `HYDRA_TORRENT_LIB_DIR=<out>/lib` (it must be the folder containing
 `libhydra_torrent_bridge.dylib`). Git, curl, tar and unzip/zip are needed for
-vcpkg's first build; see the script's header for all environment options.
+vcpkg's first build; see the script's header for all environment options. The
+bridge and its vcpkg dependencies target macOS 13.0 by default; set
+`MACOSX_DEPLOYMENT_TARGET` to raise that.
 
 To build against preinstalled dependencies instead of vcpkg, pass
 `--prefix-path DIR_OR_CMAKE_LIST`: it sets `CMAKE_PREFIX_PATH` to that path or
@@ -87,23 +92,37 @@ For a self-contained package, build the pinned LGPL media dependencies first:
 
 ```sh
 bash tools/package/build-media-deps-macos.sh
+# or cross-build the arm64 prefix on an Intel Mac:
+# bash tools/package/build-media-deps-macos.sh --arch arm64
 ```
 
 This builds LGPL FFmpeg 8.1.2 and dav1d 1.5.3 into
-`~/.cache/hydra/media-macos-<arch>` with a macOS 13.0 deployment target. Pass
+`~/.cache/hydra/media-macos-<target-arch>` with a macOS 13.0 deployment target.
+The default target is the host architecture; `--arch arm64` cross-builds. Pass
 `--prefix DIR` or set `HYDRA_MEDIA_PREFIX` to use another prefix; the script
 also writes the license texts. `cargo build -p hydra-gpui` still works for
 quick development builds against Homebrew's FFmpeg when its `pkg-config`
 files are available.
 
 `packaging/macos/package.sh --debug` produces a debug `dist/Hydra.app` and
-its zip, and `packaging/macos/package.sh` produces the release versions. The
-packager uses the media prefix (default
-`~/.cache/hydra/media-macos-<arch>`, overridden by `HYDRA_MEDIA_PREFIX` or
-`--media-prefix DIR`), bundles the FFmpeg/dav1d dylibs and license texts,
-rewrites run paths, signs the app, and checks that no runtime dependency
-points outside the app or macOS. `tools/bundle.sh` remains a development-only
-app bundle and may still load Homebrew libraries.
+its zip, and `packaging/macos/package.sh` produces the release versions. Add
+`--arch arm64` to cross-build an arm64 app on an Intel Mac. Cross-building
+needs the `aarch64-apple-darwin` Rust target, the arm64 media prefix and
+`packaging/macos/build-bridge.sh --arch arm64`. The packager uses the media
+prefix (default `~/.cache/hydra/media-macos-<target-arch>`, overridden by
+`HYDRA_MEDIA_PREFIX` or `--media-prefix DIR`), bundles the FFmpeg/dav1d
+dylibs and license texts, rewrites run paths, signs the app, verifies that
+every Mach-O uses the target architecture, and checks that no runtime
+dependency points outside the app or macOS. `tools/bundle.sh` remains a
+development-only app bundle and may still load Homebrew libraries.
+
+The manual **macOS arm64** workflow (`.github/workflows/macos-arm64.yml`)
+builds the bridge, media prefix and self-contained app on a native arm64
+`macos-15` runner, checks the bundle and runs a smoke test. It uploads the
+packaged app as `Hydra-macOS-arm64`. Native arm64 runner capacity is limited,
+so local cross-building is the fallback. The upstream Release workflow does
+not build macOS packages; attach the zips from `package.sh` to a fork release
+for the version in `VERSION`.
 
 ### Sidecars
 
