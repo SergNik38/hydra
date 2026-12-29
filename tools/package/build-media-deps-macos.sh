@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the private macOS x86_64 media dependency prefix used by Hydra 5:
+# Build the private macOS media dependency prefix used by Hydra 5 for the
+# host architecture:
 #   - dav1d 1.5.3 (BSD-2-Clause), shared library
 #   - FFmpeg 8.1.2 configured LGPL-2.1-or-later, shared libraries, no programs
 # Both are installed into one prefix with a macOS 13.0 deployment target.
@@ -12,7 +13,12 @@ DAV1D_VERSION=1.5.3
 DAV1D_SHA256=732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011
 DAV1D_URL="https://downloads.videolan.org/pub/videolan/dav1d/$DAV1D_VERSION/dav1d-$DAV1D_VERSION.tar.xz"
 
-BUILD_ARCH=x86_64
+HOST_ARCH=$(uname -m)
+case "$HOST_ARCH" in
+  arm64|aarch64) BUILD_ARCH=arm64 ;;
+  x86_64|amd64) BUILD_ARCH=x86_64 ;;
+  *) BUILD_ARCH=$HOST_ARCH ;;
+esac
 MACOS_MIN=13.0
 DOWNLOAD_RETRIES=3
 
@@ -70,8 +76,8 @@ usage() {
 Usage: tools/package/build-media-deps-macos.sh [--prefix DIR] [-h|--help]
 
 Builds LGPL FFmpeg 8.1.2 and dav1d 1.5.3 from pinned source tarballs as
-shared libraries for macOS x86_64, targeting macOS 13.0, into one private
-prefix.
+shared libraries for the host architecture (arm64 or x86_64), targeting
+macOS 13.0, into one private prefix.
 
 Options:
   --prefix DIR   Install prefix. Overrides HYDRA_MEDIA_PREFIX and the default.
@@ -134,7 +140,10 @@ if [ -e "$PREFIX" ] && [ ! -d "$PREFIX" ]; then
 fi
 
 [ "$(uname -s)" = Darwin ] || die "this script builds the macOS release and must run on macOS"
-[ "$(uname -m)" = "$BUILD_ARCH" ] || die "this script builds the x86_64 release; host is $(uname -m), not $BUILD_ARCH"
+case "$HOST_ARCH" in
+  arm64|aarch64|x86_64|amd64) ;;
+  *) die "unsupported host architecture: $HOST_ARCH (use macOS on arm64 or x86_64)" ;;
+esac
 
 missing=()
 for tool in curl shasum tar make meson ninja nasm pkg-config; do

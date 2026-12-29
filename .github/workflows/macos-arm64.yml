@@ -1,0 +1,92 @@
+name: macOS arm64
+
+# Manual build of the native arm64 Hydra 5 macOS app.
+# Builds the torrent bridge, LGPL FFmpeg/dav1d and the self-contained app
+# natively on an Apple Silicon GitHub-hosted runner, then smoke-tests it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+  HYDRA_UPDATE_RELEASES_FEED: "off"
+  MAIN_VITE_API_URL: ${{ vars.MAIN_VITE_API_URL }}
+  MAIN_VITE_AUTH_URL: ${{ vars.MAIN_VITE_AUTH_URL }}
+  MAIN_VITE_CHECKOUT_URL: ${{ vars.MAIN_VITE_CHECKOUT_URL }}
+
+jobs:
+  arm64:
+    runs-on: macos-15
+    timeout-minutes: 360
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Check build configuration
+        run: |
+          set -euo pipefail
+          for name in MAIN_VITE_API_URL MAIN_VITE_AUTH_URL MAIN_VITE_CHECKOUT_URL; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Repository variable $name is not set"
+              exit 1
+            fi
+          done
+          test "$(uname -m)" = arm64
+          uname -a
+
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install pkg-config cmake nasm meson ninja
+
+      - name: Build torrent bridge
+        run: bash packaging/macos/build-bridge.sh --arch arm64
+
+      - name: Build LGPL media dependencies
+        run: bash tools/package/build-media-deps-macos.sh
+
+      - name: Build and package Hydra
+        run: packaging/macos/package.sh
+
+      - name: Verify arm64 bundle
+        run: |
+          set -euo pipefail
+          test "$(lipo -archs dist/Hydra.app/Contents/MacOS/hydra)" = arm64
+          for lib in dist/Hydra.app/Contents/Frameworks/*.dylib; do
+            test "$(lipo -archs "$lib")" = arm64
+          done
+          codesign --verify --deep --strict --verbose=2 dist/Hydra.app
+          python3 -I packaging/macos/bundle-dylibs.py \
+            --app dist/Hydra.app --main-executable Contents/MacOS/hydra --check
+
+      - name: Upload arm64 zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Hydra-macOS-arm64
+          path: dist/Hydra-*-arm64.zip
+          if-no-files-found: error
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          TMP=$(mktemp -d)
+          export HYDRA_USER_DATA="$TMP/native"
+          export HYDRA_ELECTRON_USER_DATA="$TMP/electron"
+          export HYDRA_MUTE=1
+          export HYDRA_CLOUD_SAVE_DRY_RUN=1
+          export HYDRA_LIBRARY_SYNC_DRY_RUN=1
+          export HYDRA_SOUVENIR_DRY_RUN=1
+          if ! ./dist/Hydra.app/Contents/MacOS/hydra --hidden --quit-after 5 \
+            >"$TMP/stdout.log" 2>"$TMP/stderr.log"; then
+            tail -100 "$TMP/stderr.log"
+            exit 1
+          fi
+          grep -Ei 'first frame|panic|fatal' "$TMP/stderr.log" | tail -10
+          tail -20 "$TMP/stderr.log"
